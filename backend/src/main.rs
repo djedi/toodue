@@ -39,9 +39,10 @@ async fn main() {
     std::fs::create_dir_all(data_dir.join("attachments")).expect("create data dir");
 
     let db = db::connect(&data_dir).await.expect("open database");
+    let hub = events::Hub::new(&db);
     let state = AppState {
         db,
-        hub: events::Hub::new(),
+        hub,
         data_dir,
         http: reqwest::Client::new(),
         oauth_states: Arc::new(Mutex::new(std::collections::HashMap::new())),
