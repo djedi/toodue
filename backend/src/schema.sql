@@ -134,6 +134,12 @@ CREATE TABLE IF NOT EXISTS oauth_clients (
   created_at    TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
 );
 
+-- No public redirects: pre-integration servers must not authorize this row.
+INSERT INTO oauth_clients (id, name, client_uri, redirect_uris)
+VALUES ('sowahabit', 'SowaHabit', 'https://app.sowahabit.com', '[]')
+ON CONFLICT (id) DO UPDATE
+SET name = excluded.name, client_uri = excluded.client_uri, redirect_uris = excluded.redirect_uris;
+
 CREATE TABLE IF NOT EXISTS oauth_requests (
   id             TEXT PRIMARY KEY,
   client_id      TEXT NOT NULL REFERENCES oauth_clients(id) ON DELETE CASCADE,
@@ -174,6 +180,24 @@ CREATE TABLE IF NOT EXISTS oauth_tokens (
 
 CREATE INDEX IF NOT EXISTS idx_oauth_grants_user ON oauth_grants(user_id);
 CREATE INDEX IF NOT EXISTS idx_oauth_tokens_grant ON oauth_tokens(grant_id);
+
+CREATE TABLE IF NOT EXISTS oauth_sowahabit_families (
+  revocation_hash TEXT PRIMARY KEY,
+  grant_id        INTEGER NOT NULL REFERENCES oauth_grants(id) ON DELETE CASCADE,
+  expires_at      TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS oauth_sowahabit_tokens (
+  token_hash      TEXT PRIMARY KEY,
+  revocation_hash TEXT NOT NULL REFERENCES oauth_sowahabit_families(revocation_hash) ON DELETE CASCADE,
+  kind            TEXT NOT NULL CHECK (kind IN ('access', 'refresh')),
+  expires_at      TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_oauth_sowahabit_families_grant ON oauth_sowahabit_families(grant_id);
+CREATE INDEX IF NOT EXISTS idx_oauth_sowahabit_families_expiry ON oauth_sowahabit_families(expires_at);
+CREATE INDEX IF NOT EXISTS idx_oauth_sowahabit_tokens_family ON oauth_sowahabit_tokens(revocation_hash);
+CREATE INDEX IF NOT EXISTS idx_oauth_sowahabit_tokens_expiry ON oauth_sowahabit_tokens(expires_at);
 
 CREATE TABLE IF NOT EXISTS user_blocks (
   blocker_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,

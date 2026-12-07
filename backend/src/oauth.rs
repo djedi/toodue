@@ -3,7 +3,7 @@
 //! Implements what the MCP authorization spec expects: protected resource and
 //! authorization server metadata, dynamic client registration (plus URL-based
 //! client ID metadata documents), authorization code + PKCE (S256 only),
-//! rotating refresh tokens, and revocation. All clients are public clients.
+//! rotating refresh tokens, and revocation. SowaHabit uses a reserved confidential client.
 //! The consent screen itself lives in the SPA at `/connect`.
 
 use std::collections::HashMap;
@@ -19,11 +19,15 @@ use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use sqlx::{Any, Transaction};
 
 use crate::auth::{hash_token, now_iso, random_token, AuthUser};
 use crate::error::{ApiError, ApiResult};
 use crate::models::User;
 use crate::AppState;
+
+mod sowahabit;
+pub use sowahabit::{SowahabitSecret, SCOPE as SOWAHABIT_SCOPE};
 
 pub const SCOPES: [&str; 3] = ["read", "write", "delete"];
 const ACCESS_TOKEN_SECS: i64 = 3600;
@@ -116,8 +120,8 @@ pub async fn authorization_server_metadata(headers: HeaderMap) -> Json<Value> {
         "response_modes_supported": ["query"],
         "grant_types_supported": ["authorization_code", "refresh_token"],
         "code_challenge_methods_supported": ["S256"],
-        "token_endpoint_auth_methods_supported": ["none"],
-        "revocation_endpoint_auth_methods_supported": ["none"],
+        "token_endpoint_auth_methods_supported": ["none", "client_secret_post"],
+        "revocation_endpoint_auth_methods_supported": ["none", "client_secret_post"],
         "client_id_metadata_document_supported": true,
         "service_documentation": "https://docs.toodue.com/mcp.html",
     }))
@@ -196,6 +200,10 @@ pub fn redirect_matches(registered: &str, requested: &str) -> bool {
 #[derive(Deserialize)]
 pub struct RegisterBody {
     #[serde(default)]
+    client_id: Option<String>,
+    #[serde(default)]
+    scope: Option<String>,
+    #[serde(default)]
     client_name: Option<String>,
     #[serde(default)]
     client_uri: Option<String>,
@@ -220,6 +228,18 @@ pub async fn register(
         ));
     }
     let name = clean_name(b.client_name.as_deref());
+    if b.scope.as_deref().is_some_and(sowahabit::reserves_scope) {
+        return Err(OAuthError::bad(
+            "invalid_scope",
+            "unsupported scope requested",
+        ));
+    }
+    if sowahabit::reserved_metadata(b.client_id.as_deref(), &name, &b.redirect_uris) {
+        return Err(OAuthError::bad(
+            "invalid_client_metadata",
+            "client metadata is reserved",
+        ));
+    }
     let client_uri = b.client_uri.filter(|u| u.starts_with("https://"));
     let client_id = format!("tdc_{}", &random_token()[..32]);
     sqlx::query(&*crate::db::sql(
@@ -341,6 +361,11 @@ async fn fetch_metadata_document(st: &AppState, client_id: &str) -> Result<Clien
         return Err("client metadata has invalid redirect_uris".into());
     }
     let name = clean_name(doc["client_name"].as_str());
+    if sowahabit::reserved_metadata(Some(client_id), &name, &redirect_uris)
+        || doc["scope"].as_str().is_some_and(sowahabit::reserves_scope)
+    {
+        return Err("client metadata is reserved".into());
+    }
     let client_uri = doc["client_uri"]
         .as_str()
         .filter(|u| u.starts_with("https://"))
@@ -394,7 +419,7 @@ fn error_page(message: &str) -> Response {
              <title>Authorization error · TooDue</title>\
              <body style=\"font:16px/1.5 system-ui,sans-serif;max-width:32rem;margin:4rem auto;padding:0 1rem\">\
              <h1 style=\"font-size:1.25rem\">This connection request can't be completed</h1>\
-             <p>{escaped}</p><p>Go back to your AI agent and try connecting again.</p>"
+             <p>{escaped}</p><p>Go back to the app you were connecting and try again.</p>"
         ),
     )
         .into_response()
@@ -409,15 +434,33 @@ pub async fn authorize(
     let Some(client_id) = get("client_id") else {
         return error_page("The request is missing client_id.");
     };
-    let client = match load_client(&st, client_id).await {
-        Ok(Some(c)) => c,
-        Ok(None) => return error_page("This app isn't registered with TooDue."),
-        Err(e) => return error_page(&e),
+    let scoped = client_id == sowahabit::CLIENT_ID;
+    if scoped && st.sowahabit_secret.is_none() {
+        return error_page("This app isn't registered with TooDue.");
+    }
+    if scoped && get("redirect_uri") != Some(sowahabit::REDIRECT_URI) {
+        return error_page("The redirect URI doesn't match this app's registration.");
+    }
+    let client = if scoped {
+        Client {
+            id: sowahabit::CLIENT_ID.into(),
+            redirect_uris: vec![sowahabit::REDIRECT_URI.into()],
+        }
+    } else {
+        match load_client(&st, client_id).await {
+            Ok(Some(c)) => c,
+            Ok(None) => return error_page("This app isn't registered with TooDue."),
+            Err(e) => return error_page(&e),
+        }
     };
-    let redirect_uri = match get("redirect_uri") {
-        Some(r) => r,
-        None if client.redirect_uris.len() == 1 => client.redirect_uris[0].as_str(),
-        None => return error_page("The request is missing redirect_uri."),
+    let redirect_uri = if scoped {
+        sowahabit::REDIRECT_URI
+    } else {
+        match get("redirect_uri") {
+            Some(r) => r,
+            None if client.redirect_uris.len() == 1 => client.redirect_uris[0].as_str(),
+            None => return error_page("The request is missing redirect_uri."),
+        }
     };
     if !client
         .redirect_uris
@@ -445,21 +488,40 @@ pub async fn authorize(
     if get("code_challenge_method") != Some("S256") {
         return fail("invalid_request", "code_challenge_method must be S256");
     }
-    if let Some(resource) = get("resource") {
-        if resource.trim_end_matches('/') != mcp_url(&headers) {
+    let scope = if scoped {
+        if !sowahabit::valid_challenge(challenge) {
+            return fail("invalid_request", "invalid S256 code_challenge");
+        }
+        if q.get("resource")
+            .is_some_and(|resource| resource != sowahabit::RESOURCE)
+        {
             return fail("invalid_target", "unknown resource");
         }
-    }
-    let mut scopes = match get("scope") {
-        Some(s) => parse_scope(s),
-        None => SCOPES.to_vec(),
+        if get("scope") != Some(SOWAHABIT_SCOPE) {
+            return fail("invalid_scope", "scope must be sowahabit_tasks");
+        }
+        SOWAHABIT_SCOPE.to_string()
+    } else {
+        if let Some(resource) = get("resource") {
+            if resource.trim_end_matches('/') != mcp_url(&headers) {
+                return fail("invalid_target", "unknown resource");
+            }
+        }
+        let mut scopes = match get("scope") {
+            Some(s) if sowahabit::reserves_scope(s) => {
+                return fail("invalid_scope", "unsupported scope requested");
+            }
+            Some(s) => parse_scope(s),
+            None => SCOPES.to_vec(),
+        };
+        if scopes.is_empty() {
+            return fail("invalid_scope", "no supported scopes requested");
+        }
+        if !scopes.contains(&"read") {
+            scopes.insert(0, "read");
+        }
+        scopes.join(" ")
     };
-    if scopes.is_empty() {
-        return fail("invalid_scope", "no supported scopes requested");
-    }
-    if !scopes.contains(&"read") {
-        scopes.insert(0, "read");
-    }
 
     let id = random_token();
     let res = sqlx::query(&*crate::db::sql(
@@ -469,10 +531,10 @@ pub async fn authorize(
     .bind(&id)
     .bind(&client.id)
     .bind(redirect_uri)
-    .bind(scopes.join(" "))
+    .bind(scope)
     .bind(state)
     .bind(challenge)
-    .bind(get("resource"))
+    .bind(if scoped { Some(sowahabit::RESOURCE) } else { get("resource") })
     .bind(iso_in(Duration::seconds(REQUEST_SECS)))
     .execute(&st.db.pool)
     .await;
@@ -506,12 +568,28 @@ async fn pending_request(st: &AppState, id: &str) -> ApiResult<PendingRequest> {
     .bind(now_iso())
     .fetch_optional(&st.db.pool)
     .await?
-    .ok_or_else(|| {
-        ApiError(
-            StatusCode::NOT_FOUND,
-            "This connection request has expired. Start again from your AI agent.".into(),
-        )
+    .filter(|req| {
+        req.client_id != sowahabit::CLIENT_ID
+            || (st.sowahabit_secret.is_some()
+                && req.scope == SOWAHABIT_SCOPE
+                && req.redirect_uri == sowahabit::REDIRECT_URI)
     })
+    .ok_or_else(expired_request)
+}
+
+fn expired_request() -> ApiError {
+    ApiError(
+        StatusCode::NOT_FOUND,
+        "This connection request has expired. Start again from the app you were connecting.".into(),
+    )
+}
+
+fn consent_scopes(client_id: &str, scope: &str) -> Vec<&'static str> {
+    if client_id == sowahabit::CLIENT_ID && scope == SOWAHABIT_SCOPE {
+        vec![SOWAHABIT_SCOPE]
+    } else {
+        parse_scope(scope)
+    }
 }
 
 /// Host (or scheme for app redirects) the user is sending the code to.
@@ -545,8 +623,8 @@ pub async fn request_info(
         "client_name": req.name,
         "client_uri": req.client_uri,
         "redirect": redirect_label(&req.redirect_uri),
-        "scopes": parse_scope(&req.scope),
-        "connected_scopes": existing.map(|e| parse_scope(&e.0)),
+        "scopes": consent_scopes(&req.client_id, &req.scope),
+        "connected_scopes": existing.map(|e| consent_scopes(&req.client_id, &e.0)),
     })))
 }
 
@@ -564,20 +642,25 @@ pub async fn decide(
     Json(b): Json<Decision>,
 ) -> ApiResult<Json<Value>> {
     let req = pending_request(&st, &id).await?;
-    // Single use: whichever way the user decides, the request is consumed.
-    sqlx::query(&*crate::db::sql("DELETE FROM oauth_requests WHERE id = ?"))
-        .bind(&id)
-        .execute(&st.db.pool)
-        .await?;
+    let mut tx = st.db.pool.begin().await?;
+    let consumed = sqlx::query(&*crate::db::sql(
+        "DELETE FROM oauth_requests WHERE id = ? AND expires_at > ?",
+    ))
+    .bind(&id)
+    .bind(now_iso())
+    .execute(&mut *tx)
+    .await?;
+    if consumed.rows_affected() == 0 {
+        return Err(expired_request());
+    }
+    let scoped = req.client_id == sowahabit::CLIENT_ID;
     let mut params: Vec<(&str, String)> = Vec::new();
-    if b.approve {
-        let requested = parse_scope(&req.scope);
-        let chosen: Vec<&str> = requested
-            .iter()
-            .copied()
+    if b.approve && (!scoped || b.scopes == [SOWAHABIT_SCOPE]) {
+        let scope = consent_scopes(&req.client_id, &req.scope)
+            .into_iter()
             .filter(|s| *s == "read" || b.scopes.iter().any(|c| c == s))
-            .collect();
-        let scope = chosen.join(" ");
+            .collect::<Vec<_>>()
+            .join(" ");
         let (grant_id,): (i64,) = sqlx::query_as(&*crate::db::sql(
             "INSERT INTO oauth_grants (user_id, client_id, scope) VALUES (?, ?, ?) \
              ON CONFLICT (user_id, client_id) DO UPDATE SET scope = excluded.scope RETURNING id",
@@ -585,7 +668,7 @@ pub async fn decide(
         .bind(user.id)
         .bind(&req.client_id)
         .bind(&scope)
-        .fetch_one(&st.db.pool)
+        .fetch_one(&mut *tx)
         .await?;
         let code = random_token();
         sqlx::query(&*crate::db::sql(
@@ -598,19 +681,25 @@ pub async fn decide(
         .bind(&req.code_challenge)
         .bind(&scope)
         .bind(iso_in(Duration::seconds(CODE_SECS)))
-        .execute(&st.db.pool)
+        .execute(&mut *tx)
         .await?;
         params.push(("code", code));
     } else {
         params.push(("error", "access_denied".into()));
         params.push(("error_description", "The user denied access".into()));
     }
+    tx.commit().await?;
     if let Some(s) = req.state {
         params.push(("state", s));
     }
     let pairs: Vec<(&str, &str)> = params.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let redirect_uri = if scoped {
+        sowahabit::REDIRECT_URI
+    } else {
+        &req.redirect_uri
+    };
     Ok(Json(json!({
-        "redirect_to": with_query(&req.redirect_uri, &pairs),
+        "redirect_to": with_query(redirect_uri, &pairs),
     })))
 }
 
@@ -623,9 +712,38 @@ struct TokenResponse {
     expires_in: i64,
     refresh_token: String,
     scope: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    revocation_token: Option<String>,
 }
 
-async fn issue_tokens(st: &AppState, grant_id: i64, scope: &str) -> Result<Response, OAuthError> {
+fn token_response(
+    access: String,
+    refresh: String,
+    scope: &str,
+    revocation_token: Option<String>,
+) -> Response {
+    (
+        [
+            (header::CACHE_CONTROL, "no-store"),
+            (header::PRAGMA, "no-cache"),
+        ],
+        Json(TokenResponse {
+            access_token: access,
+            token_type: "Bearer",
+            expires_in: ACCESS_TOKEN_SECS,
+            refresh_token: refresh,
+            scope: scope.to_string(),
+            revocation_token,
+        }),
+    )
+        .into_response()
+}
+
+async fn issue_tokens(
+    tx: &mut Transaction<'_, Any>,
+    grant_id: i64,
+    scope: &str,
+) -> Result<Response, OAuthError> {
     let access = format!("tdue_at_{}", random_token());
     let refresh = format!("tdue_rt_{}", random_token());
     for (token, kind, expires) in [
@@ -648,20 +766,30 @@ async fn issue_tokens(st: &AppState, grant_id: i64, scope: &str) -> Result<Respo
         .bind(kind)
         .bind(scope)
         .bind(expires)
-        .execute(&st.db.pool)
+        .execute(&mut **tx)
         .await?;
     }
-    Ok((
-        [(header::CACHE_CONTROL, "no-store")],
-        Json(TokenResponse {
-            access_token: access,
-            token_type: "Bearer",
-            expires_in: ACCESS_TOKEN_SECS,
-            refresh_token: refresh,
-            scope: scope.to_string(),
-        }),
-    )
-        .into_response())
+    Ok(token_response(access, refresh, scope, None))
+}
+
+// Taking the parent lock first serializes token consumption with other exchanges
+// and grant deletion. In SQLite the first write also avoids upgrading a read snapshot.
+async fn lock_code_grant(
+    tx: &mut Transaction<'_, Any>,
+    code_hash: &str,
+    scoped: bool,
+) -> Result<Option<(i64, String)>, sqlx::Error> {
+    let comparison = if scoped { "=" } else { "<>" };
+    let statement = format!(
+        "UPDATE oauth_grants SET scope = scope WHERE id = \
+         (SELECT grant_id FROM oauth_codes WHERE code_hash = ?) \
+         AND client_id {comparison} ? RETURNING id, client_id",
+    );
+    sqlx::query_as(&*crate::db::sql(&statement))
+        .bind(code_hash)
+        .bind(sowahabit::CLIENT_ID)
+        .fetch_optional(&mut **tx)
+        .await
 }
 
 pub fn pkce_challenge(verifier: &str) -> String {
@@ -675,73 +803,79 @@ pub async fn token(
     let get = |k: &str| f.get(k).map(String::as_str).filter(|v| !v.is_empty());
     let client_id = get("client_id")
         .ok_or_else(|| OAuthError::bad("invalid_request", "client_id is required"))?;
-    match get("grant_type") {
+    if client_id == sowahabit::CLIENT_ID {
+        return sowahabit::token(&st, &f).await;
+    }
+
+    let mut tx = st.db.pool.begin().await?;
+    let response = match get("grant_type") {
         Some("authorization_code") => {
             let code = get("code")
                 .ok_or_else(|| OAuthError::bad("invalid_request", "code is required"))?;
             let verifier = get("code_verifier")
                 .ok_or_else(|| OAuthError::bad("invalid_request", "code_verifier is required"))?;
             let code_hash = hash_token(code);
-            let row: Option<(i64, String, String, String, String)> =
-                sqlx::query_as(&*crate::db::sql(
-                    "SELECT c.grant_id, c.redirect_uri, c.code_challenge, c.scope, g.client_id \
-                     FROM oauth_codes c JOIN oauth_grants g ON g.id = c.grant_id \
-                     WHERE c.code_hash = ? AND c.expires_at > ?",
-                ))
-                .bind(&code_hash)
-                .bind(now_iso())
-                .fetch_optional(&st.db.pool)
-                .await?;
-            // Codes are single use, valid or not.
-            sqlx::query(&*crate::db::sql(
-                "DELETE FROM oauth_codes WHERE code_hash = ?",
+            let invalid =
+                || OAuthError::bad("invalid_grant", "authorization code is invalid or expired");
+            let (grant_id, grant_client) = lock_code_grant(&mut tx, &code_hash, false)
+                .await?
+                .ok_or_else(invalid)?;
+            let row: Option<(String, String, String, String)> = sqlx::query_as(&*crate::db::sql(
+                "DELETE FROM oauth_codes WHERE code_hash = ? AND grant_id = ? \
+                 RETURNING redirect_uri, code_challenge, scope, expires_at",
             ))
             .bind(&code_hash)
-            .execute(&st.db.pool)
+            .bind(grant_id)
+            .fetch_optional(&mut *tx)
             .await?;
-            let (grant_id, redirect_uri, challenge, scope, grant_client) =
-                row.ok_or_else(|| {
-                    OAuthError::bad("invalid_grant", "authorization code is invalid or expired")
-                })?;
-            if grant_client != client_id {
-                return Err(OAuthError::bad(
+            let (redirect_uri, challenge, scope, expires_at) = row.ok_or_else(invalid)?;
+            let error = if expires_at <= now_iso() {
+                Some(invalid())
+            } else if grant_client != client_id {
+                Some(OAuthError::bad(
                     "invalid_grant",
                     "code was issued to another client",
-                ));
+                ))
+            } else if get("redirect_uri").is_some_and(|r| r != redirect_uri) {
+                Some(OAuthError::bad("invalid_grant", "redirect_uri mismatch"))
+            } else if pkce_challenge(verifier) != challenge {
+                Some(OAuthError::bad("invalid_grant", "PKCE verification failed"))
+            } else {
+                None
+            };
+            // Preserve single use even for an invalid exchange of a public-client code.
+            if let Some(error) = error {
+                tx.commit().await?;
+                return Err(error);
             }
-            if let Some(r) = get("redirect_uri") {
-                if r != redirect_uri {
-                    return Err(OAuthError::bad("invalid_grant", "redirect_uri mismatch"));
-                }
-            }
-            if pkce_challenge(verifier) != challenge {
-                return Err(OAuthError::bad("invalid_grant", "PKCE verification failed"));
-            }
-            issue_tokens(&st, grant_id, &scope).await
+            issue_tokens(&mut tx, grant_id, &scope).await?
         }
         Some("refresh_token") => {
             let refresh = get("refresh_token")
                 .ok_or_else(|| OAuthError::bad("invalid_request", "refresh_token is required"))?;
             let token_hash = hash_token(refresh);
-            let row: Option<(i64, String, String)> = sqlx::query_as(&*crate::db::sql(
-                "SELECT t.grant_id, t.scope, g.client_id FROM oauth_tokens t \
-                 JOIN oauth_grants g ON g.id = t.grant_id \
-                 WHERE t.token_hash = ? AND t.kind = 'refresh' AND t.expires_at > ?",
+            let invalid =
+                || OAuthError::bad("invalid_grant", "refresh token is invalid or expired");
+            let grant: Option<i64> = sqlx::query_scalar(&*crate::db::sql(
+                "UPDATE oauth_grants SET scope = scope WHERE id = \
+                 (SELECT grant_id FROM oauth_tokens WHERE token_hash = ? AND kind = 'refresh') \
+                 AND client_id = ? RETURNING id",
             ))
             .bind(&token_hash)
-            .bind(now_iso())
-            .fetch_optional(&st.db.pool)
+            .bind(client_id)
+            .fetch_optional(&mut *tx)
             .await?;
-            let (grant_id, scope, grant_client) = row.ok_or_else(|| {
-                OAuthError::bad("invalid_grant", "refresh token is invalid or expired")
-            })?;
-            if grant_client != client_id {
-                return Err(OAuthError::bad(
-                    "invalid_grant",
-                    "token was issued to another client",
-                ));
-            }
-            // A narrower scope may be requested; never a wider one.
+            let grant_id = grant.ok_or_else(invalid)?;
+            let scope: String = sqlx::query_scalar(&*crate::db::sql(
+                "DELETE FROM oauth_tokens WHERE token_hash = ? AND grant_id = ? \
+                 AND kind = 'refresh' AND expires_at > ? RETURNING scope",
+            ))
+            .bind(&token_hash)
+            .bind(grant_id)
+            .bind(now_iso())
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(invalid)?;
             let scope = match get("scope") {
                 Some(s) => {
                     let current = parse_scope(&scope);
@@ -753,26 +887,30 @@ pub async fn token(
                 }
                 None => scope,
             };
-            // Rotate: the old refresh token stops working.
-            sqlx::query(&*crate::db::sql(
-                "DELETE FROM oauth_tokens WHERE token_hash = ?",
-            ))
-            .bind(&token_hash)
-            .execute(&st.db.pool)
-            .await?;
-            issue_tokens(&st, grant_id, &scope).await
+            issue_tokens(&mut tx, grant_id, &scope).await?
         }
-        _ => Err(OAuthError::bad(
-            "unsupported_grant_type",
-            "grant_type must be authorization_code or refresh_token",
-        )),
-    }
+        _ => {
+            return Err(OAuthError::bad(
+                "unsupported_grant_type",
+                "grant_type must be authorization_code or refresh_token",
+            ))
+        }
+    };
+    tx.commit().await?;
+    Ok(response)
 }
 
 pub async fn revoke(
     State(st): State<AppState>,
     Form(f): Form<HashMap<String, String>>,
 ) -> Result<StatusCode, OAuthError> {
+    if f.get("client_id")
+        .is_some_and(|id| id == sowahabit::CLIENT_ID)
+        || f.get("token")
+            .is_some_and(|token| sowahabit::is_credential(token))
+    {
+        return sowahabit::revoke(&st, &f).await;
+    }
     if let Some(token) = f.get("token") {
         sqlx::query(&*crate::db::sql(
             "DELETE FROM oauth_tokens WHERE token_hash = ?",
@@ -792,6 +930,9 @@ pub struct OAuthAccess {
 }
 
 pub async fn access_from_token(st: &AppState, token: &str) -> ApiResult<Option<OAuthAccess>> {
+    if token.starts_with(sowahabit::ACCESS_PREFIX) {
+        return sowahabit::access_from_token(st, token).await;
+    }
     let row: Option<(i64, String, String, i64, String)> = sqlx::query_as(&*crate::db::sql(
         "SELECT u.id, u.email, u.name, g.id, t.scope FROM oauth_tokens t \
          JOIN oauth_grants g ON g.id = t.grant_id JOIN users u ON u.id = g.user_id \
@@ -804,6 +945,14 @@ pub async fn access_from_token(st: &AppState, token: &str) -> ApiResult<Option<O
     let Some((id, email, name, grant_id, scope)) = row else {
         return Ok(None);
     };
+    mark_grant_used(st, grant_id).await?;
+    Ok(Some(OAuthAccess {
+        user: User { id, email, name },
+        scopes: parse_scope(&scope),
+    }))
+}
+
+async fn mark_grant_used(st: &AppState, grant_id: i64) -> ApiResult<()> {
     sqlx::query(&*crate::db::sql(
         "UPDATE oauth_grants SET last_used_at = ? WHERE id = ?",
     ))
@@ -811,10 +960,7 @@ pub async fn access_from_token(st: &AppState, token: &str) -> ApiResult<Option<O
     .bind(grant_id)
     .execute(&st.db.pool)
     .await?;
-    Ok(Some(OAuthAccess {
-        user: User { id, email, name },
-        scopes: parse_scope(&scope),
-    }))
+    Ok(())
 }
 
 /* ---------- connected apps (settings screen) ---------- */
@@ -870,7 +1016,13 @@ pub async fn server_info(headers: HeaderMap) -> Json<Value> {
 /// Drops expired requests, codes, and tokens.
 pub async fn cleanup(st: &AppState) {
     let now = now_iso();
-    for table in ["oauth_requests", "oauth_codes", "oauth_tokens"] {
+    for table in [
+        "oauth_requests",
+        "oauth_codes",
+        "oauth_tokens",
+        "oauth_sowahabit_families",
+        "oauth_sowahabit_tokens",
+    ] {
         let sql = format!("DELETE FROM {table} WHERE expires_at <= ?");
         if let Err(e) = sqlx::query(&*crate::db::sql(&sql))
             .bind(&now)
@@ -953,3 +1105,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod sowahabit_tests;
