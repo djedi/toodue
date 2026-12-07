@@ -30,6 +30,8 @@ TABLES: list[tuple[str, list[str]]] = [
     ("oauth_clients", ["id", "name", "client_uri", "redirect_uris", "created_at"]),
     ("oauth_grants", ["id", "user_id", "client_id", "scope", "last_used_at", "created_at"]),
     ("oauth_tokens", ["token_hash", "grant_id", "kind", "scope", "expires_at"]),
+    ("oauth_sowahabit_families", ["revocation_hash", "grant_id", "expires_at"]),
+    ("oauth_sowahabit_tokens", ["token_hash", "revocation_hash", "kind", "expires_at"]),
 ]
 
 SEQUENCE_TABLES = ["users", "projects", "api_keys", "tasks", "comments", "attachments", "oauth_grants"]
@@ -95,6 +97,12 @@ def main() -> int:
         for row in conn.execute(select_sql):
             values = ", ".join(q_value(row[c]) for c in columns)
             print(f"INSERT INTO {q_ident(table)} ({col_sql}) VALUES ({values});")
+
+    print(
+        "INSERT INTO oauth_clients (id, name, client_uri, redirect_uris) "
+        "VALUES ('sowahabit', 'SowaHabit', 'https://app.sowahabit.com', '[]') "
+        "ON CONFLICT (id) DO UPDATE SET redirect_uris = '[]';"
+    )
 
     for table in SEQUENCE_TABLES:
         print(

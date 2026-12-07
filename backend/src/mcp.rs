@@ -18,7 +18,7 @@ use serde_json::{json, Value};
 use crate::auth::{bearer_token, user_from_bearer, AuthUser};
 use crate::error::ApiError;
 use crate::models::{Task, User};
-use crate::oauth::{self, SCOPES};
+use crate::oauth::{self, SCOPES, SOWAHABIT_SCOPE};
 use crate::routes::{comments, projects, tasks};
 use crate::AppState;
 
@@ -183,7 +183,11 @@ async fn dispatch(st: &AppState, caller: &Caller, msg: Value) -> Option<Value> {
                         "version": env!("CARGO_PKG_VERSION"),
                         "websiteUrl": "https://toodue.com",
                     },
-                    "instructions": INSTRUCTIONS,
+                    "instructions": if caller.scopes.contains(&SOWAHABIT_SCOPE) {
+                        "SowaHabit can identify the connected account and its Inbox, create a named Inbox task, and check a task's completion by ID."
+                    } else {
+                        INSTRUCTIONS
+                    },
                 }),
             )
         }
@@ -217,7 +221,10 @@ async fn dispatch(st: &AppState, caller: &Caller, msg: Value) -> Option<Value> {
                 ));
             }
             let args = match params.get("arguments") {
-                Some(Value::Object(_)) => params["arguments"].clone(),
+                Some(args @ Value::Object(_)) => args.clone(),
+                Some(_) if scope == SOWAHABIT_SCOPE => {
+                    return Some(rpc_result(id, tool_error("arguments must be an object")));
+                }
                 _ => json!({}),
             };
             let result = match call_tool(st, &caller.user, name, args).await {
@@ -293,6 +300,23 @@ fn tool_defs() -> Vec<(&'static str, Value)> {
     update_props["completed"] = json!({ "type": "boolean" });
 
     vec![
+        (SOWAHABIT_SCOPE, tool("toodue_sowahabit_me", "Connected account",
+            "Return the connected TooDue account ID.",
+            json!({ "type": "object", "properties": {}, "additionalProperties": false }), true, false)),
+        (SOWAHABIT_SCOPE, tool("toodue_sowahabit_inbox", "Own Inbox",
+            "Return the connected account's Inbox project ID.",
+            json!({ "type": "object", "properties": {}, "additionalProperties": false }), true, false)),
+        (SOWAHABIT_SCOPE, tool("toodue_sowahabit_create_task", "Create Inbox task",
+            "Create a named task in the connected account's Inbox.",
+            json!({ "type": "object", "required": ["name", "project_id"], "additionalProperties": false, "properties": {
+                "name": { "type": "string" },
+                "project_id": { "type": "integer", "minimum": 1 }
+            } }), false, false)),
+        (SOWAHABIT_SCOPE, tool("toodue_sowahabit_get_task", "Check task completion",
+            "Return the ID and completion timestamp for a task the connected account can access.",
+            json!({ "type": "object", "required": ["id"], "additionalProperties": false, "properties": {
+                "id": { "type": "integer", "minimum": 1 }
+            } }), true, false)),
         ("read", tool("toodue_me", "Who am I", "Return the TooDue account this connection acts as.",
             json!({ "type": "object", "properties": {} }), true, false)),
         ("read", tool("toodue_list_projects", "List projects",
@@ -373,6 +397,33 @@ struct AgendaArgs {
     today: Option<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EmptyArgs {}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SowahabitTaskId {
+    id: i64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SowahabitCreateTask {
+    name: String,
+    project_id: i64,
+}
+
+async fn own_inbox_id(st: &AppState, user_id: i64) -> Result<i64, String> {
+    sqlx::query_scalar(&*crate::db::sql(
+        "SELECT id FROM projects WHERE owner_id = ? AND is_inbox = 1 ORDER BY id LIMIT 1",
+    ))
+    .bind(user_id)
+    .fetch_one(&st.db.pool)
+    .await
+    .map_err(|_| "could not find your Inbox".to_string())
+}
+
 async fn call_tool(
     st: &AppState,
     user: &User,
@@ -382,6 +433,55 @@ async fn call_tool(
     let s = || State(st.clone());
     let u = || AuthUser(user.clone());
     match name {
+        "toodue_sowahabit_me" => {
+            parse::<EmptyArgs>(args)?;
+            Ok(json!({ "id": user.id }))
+        }
+        "toodue_sowahabit_inbox" => {
+            parse::<EmptyArgs>(args)?;
+            Ok(json!({ "id": own_inbox_id(st, user.id).await? }))
+        }
+        "toodue_sowahabit_create_task" => {
+            let body: SowahabitCreateTask = parse(args)?;
+            if body.project_id != own_inbox_id(st, user.id).await? {
+                return Err("project_id must be your Inbox".into());
+            }
+            let task = tasks::create(
+                s(),
+                u(),
+                Json(tasks::CreateTask {
+                    project_id: Some(body.project_id),
+                    parent_id: None,
+                    name: body.name,
+                    description: String::new(),
+                    due_date: None,
+                    due_time: None,
+                    deadline: None,
+                    repeat_rule: None,
+                    priority: None,
+                }),
+            )
+            .await
+            .map_err(api_err)?
+            .0;
+            to_value(task)
+        }
+        "toodue_sowahabit_get_task" => {
+            let a: SowahabitTaskId = parse(args)?;
+            // Check membership in the same snapshot as the task lookup. Do not
+            // distinguish inaccessible IDs from nonexistent ones on this scope.
+            let (id, completed_at): (i64, Option<String>) = sqlx::query_as(&*crate::db::sql(
+                "SELECT t.id, t.completed_at FROM tasks t WHERE t.id = ? AND EXISTS \
+                 (SELECT 1 FROM project_members m WHERE m.project_id = t.project_id AND m.user_id = ?)",
+            ))
+            .bind(a.id)
+            .bind(user.id)
+            .fetch_optional(&st.db.pool)
+            .await
+            .map_err(|_| "could not check task completion".to_string())?
+            .ok_or_else(|| "task unavailable".to_string())?;
+            Ok(json!({ "task": { "id": id, "completed_at": completed_at } }))
+        }
         "toodue_me" => to_value(user),
         "toodue_list_projects" => Ok(projects::list(s(), u()).await.map_err(api_err)?.0),
         "toodue_get_project" => {
@@ -416,13 +516,9 @@ async fn call_tool(
             if args.get("project_id").is_none_or(Value::is_null)
                 && args.get("parent_id").is_none_or(Value::is_null)
             {
-                let (inbox,): (i64,) = sqlx::query_as(&*crate::db::sql(
-                    "SELECT id FROM projects WHERE owner_id = ? AND is_inbox = 1 ORDER BY id LIMIT 1",
-                ))
-                .bind(user.id)
-                .fetch_one(&st.db.pool)
-                .await
-                .map_err(|_| "could not find your Inbox; pass project_id".to_string())?;
+                let inbox = own_inbox_id(st, user.id)
+                    .await
+                    .map_err(|e| format!("{e}; pass project_id"))?;
                 args["project_id"] = json!(inbox);
             }
             let b: tasks::CreateTask = parse(args)?;
@@ -541,7 +637,9 @@ mod tests {
             .iter()
             .map(|(_, d)| d["name"].as_str().unwrap())
             .collect();
-        assert!(defs.iter().all(|(s, _)| SCOPES.contains(s)));
+        assert!(defs
+            .iter()
+            .all(|(s, _)| SCOPES.contains(s) || *s == SOWAHABIT_SCOPE));
         names.sort();
         let len = names.len();
         names.dedup();
@@ -555,7 +653,9 @@ mod tests {
                 def["annotations"]["destructiveHint"] == true,
                 scope == "delete"
             );
-            assert_eq!(def["annotations"]["readOnlyHint"] == true, scope == "read");
+            let read_only = scope == "read"
+                || (scope == SOWAHABIT_SCOPE && def["name"] != "toodue_sowahabit_create_task");
+            assert_eq!(def["annotations"]["readOnlyHint"] == true, read_only);
         }
     }
 }

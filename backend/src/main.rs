@@ -29,6 +29,7 @@ pub struct AppState {
     pub http: reqwest::Client,
     pub oauth_states: gcal::OauthStates,
     pub link_tokens: auth::LinkTokens,
+    pub sowahabit_secret: Option<oauth::SowahabitSecret>,
 }
 
 #[tokio::main]
@@ -51,6 +52,7 @@ async fn main() {
         http: reqwest::Client::new(),
         oauth_states: Arc::new(Mutex::new(std::collections::HashMap::new())),
         link_tokens: Arc::new(Mutex::new(std::collections::HashMap::new())),
+        sowahabit_secret: oauth::SowahabitSecret::from_env(),
     };
 
     // Keep Google Calendar watch channels alive and sync tokens primed.
@@ -232,7 +234,10 @@ async fn main() {
         .merge(mcp_routes)
         .route("/oauth/authorize", get(oauth::authorize))
         .fallback_service(spa)
-        .layer(TraceLayer::new_for_http())
+        .layer(TraceLayer::new_for_http().make_span_with(|request: &axum::http::Request<_>| {
+            let route = request.extensions().get::<axum::extract::MatchedPath>();
+            tracing::debug_span!("request", method = %request.method(), route = route.map_or("unmatched", |r| r.as_str()))
+        }))
         .with_state(state);
 
     let port: u16 = std::env::var("PORT")

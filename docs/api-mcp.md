@@ -69,7 +69,46 @@ App-only (session cookie) endpoints backing the UI: `GET/POST /api/oauth/request
 
 Tokens: access tokens (`tdue_at_…`) last 1 hour; refresh tokens (`tdue_rt_…`) last 90 days and rotate on use. Only SHA-256 hashes are stored. OAuth tokens are accepted only at `/mcp`. Set `PUBLIC_URL` in production so metadata URLs are correct behind a proxy (otherwise they're derived from `X-Forwarded-Proto`/`X-Forwarded-Host`/`Host`).
 
-API keys also work at `/mcp` as `Authorization: Bearer tdue_…` and grant all scopes.
+API keys also work at `/mcp` as `Authorization: Bearer tdue_…` and grant the public MCP scopes.
+
+## SowaHabit OAuth
+
+SowaHabit uses the static confidential client `sowahabit` with the single scope `sowahabit_tasks`. The user must explicitly select that permission and approve it on TooDue's consent screen. The scope is reserved and omitted from public client discovery.
+
+| Setting | Value |
+| --- | --- |
+| TooDue origin | `https://app.toodue.com` |
+| Client ID | `sowahabit` |
+| Redirect URI | `https://app.sowahabit.com/api/toodue/oauth/callback` |
+| Resource | `https://app.toodue.com/mcp` |
+| Grant | Authorization code with PKCE S256, followed by rotating refresh tokens |
+| Client authentication | `client_secret_post` on `/oauth/token` and `/oauth/revoke` |
+
+Send `response_type=code`, `client_id`, the exact `redirect_uri`, `scope=sowahabit_tasks`, `resource`, `state`, `code_challenge`, and `code_challenge_method=S256` to `GET /oauth/authorize`. Verify the returned `state` on the SowaHabit server. Exchange the code with an `application/x-www-form-urlencoded` POST to `/oauth/token` containing `grant_type=authorization_code`, `client_id`, `client_secret`, `code`, the same explicit `redirect_uri`, and `code_verifier`. Refresh with `grant_type=refresh_token`, `client_id`, `client_secret`, and the current `refresh_token`. If supplied on either token request, `scope` and `resource` must match the table and scope above.
+
+The token response contains `access_token`, `token_type`, `expires_in`, `refresh_token`, `scope`, and `revocation_token`. Store all credentials server-side and treat them as opaque. The access token lasts one hour and refresh expiry advances to 90 days from each successful rotation. Serialize refreshes for a connection, persist the returned tokens together, and treat `invalid_grant` as terminal for the submitted credential. A new authorization creates a separate token family for the same user.
+
+Save the `revocation_token` from the initial response. It stays the same across refreshes, including when a rotation response is lost. To disconnect or retire a replaced connection, form POST `token=<revocation_token>`, `client_id=sowahabit`, and `client_secret` to `/oauth/revoke`. This revokes every access and refresh token in that family. An unknown or previously revoked handle returns HTTP 200 after successful client authentication. Disconnecting SowaHabit from TooDue Settings removes all of that user's SowaHabit families.
+
+### Scoped MCP contract
+
+Send JSON-RPC `tools/call` to `POST /mcp` with a Bearer access token and `params.name` and `params.arguments`. The transport is stateless. A successful result has one text item in `result.content`. Parse its `text` as JSON.
+
+| Tool | Arguments | Parsed result |
+| --- | --- | --- |
+| `toodue_sowahabit_me` | `{}` | `{id}` with the positive TooDue user ID |
+| `toodue_sowahabit_inbox` | `{}` | `{id}` with the positive ID of the user's own Inbox |
+| `toodue_sowahabit_create_task` | `{name, project_id}` | The standard full task-create object, including `creator_id`, `project_id`, and `name`. The project ID must be the user's own Inbox. |
+| `toodue_sowahabit_get_task` | `{id}` | `{task: {id, completed_at}}`. The timestamp is ISO 8601 or `null`. Standard project membership applies, including for tasks linked earlier via an API key. |
+
+IDs are signed 64-bit integers. Tool errors use the existing MCP error semantics. Task creation has no idempotency key. If a timeout or lost response leaves the result ambiguous, the caller should surface that uncertainty and avoid automatic retries that could create duplicates.
+
+### Provider rollout
+
+1. Set `PUBLIC_URL=https://app.toodue.com` on the provider. Keep `SOWAHABIT_OAUTH_CLIENT_SECRET` unset while staging the release. PostgreSQL and SQLite apply the additive schema at startup and provision the static client row. The new `oauth_sowahabit_families` and `oauth_sowahabit_tokens` tables store SHA-256 credential hashes, with cascading grant and family deletion. Existing OAuth grants, tokens and API keys keep their current permissions.
+2. In an isolated environment, exercise browser consent, code exchange, the four MCP tools, refresh, and family revocation with mock credentials. Include the database engine used in production.
+3. Generate a dedicated shared secret with `openssl rand -hex 32` and supply it server-side to both apps via their secret stores. TooDue reads `SOWAHABIT_OAUTH_CLIENT_SECRET` at startup. The SowaHabit client stays disabled with a missing or weak value. Configure reverse-proxy request logging to omit credential headers, bodies, and OAuth query strings.
+4. Bring all provider instances onto the new release and secret configuration before enabling the SowaHabit consumer. To disable the connection path, stop new connections on the consumer and remove the provider secret from every instance. Disabling does not delete persisted families. Revoke affected connections if credentials are compromised.
 
 ## REST API with API keys
 

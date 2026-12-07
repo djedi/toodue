@@ -34,3 +34,8 @@ test('isAppRedirect detects desktop app callbacks', () => {
   assert.equal(isAppRedirect('https://claude.ai/api/mcp/auth_callback?code=x'), false);
   assert.equal(isAppRedirect('http://127.0.0.1:3000/cb'), false);
 });
+
+test('SowaHabit consent describes exactly the scoped permissions', () => {
+  assert.deepEqual(scopeLabels('sowahabit_tasks'), ['Use TooDue with SowaHabit']);
+  assert.equal(summarizeScope('sowahabit_tasks'), 'SowaHabit task access');
+});

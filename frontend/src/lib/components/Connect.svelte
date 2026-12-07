@@ -23,12 +23,15 @@
       .get(`/oauth/requests/${encodeURIComponent(requestId)}`)
       .then((r) => {
         info = r;
-        chosen = [...r.scopes];
+        chosen = r.scopes.filter((id) => !SCOPES.find((scope) => scope.id === id)?.requiresOptIn);
       })
       .catch((err) => (error = err.message));
   });
 
   const requested = $derived(SCOPES.filter((s) => info?.scopes.includes(s.id)));
+
+  const needsOptIn = $derived(requested.some((s) => s.requiresOptIn && !chosen.includes(s.id)));
+  const isSowahabit = $derived(info?.scopes.includes('sowahabit_tasks'));
 
   function toggle(id) {
     chosen = chosen.includes(id) ? chosen.filter((s) => s !== id) : [...chosen, id];
@@ -136,7 +139,7 @@
           </button>
         </div>
 
-        <p class="mt-5 text-sm font-medium">This agent will be able to:</p>
+        <p class="mt-5 text-sm font-medium">Permissions this app is requesting</p>
         <ul class="mt-2 space-y-2">
           {#each requested as scope (scope.id)}
             <li>
@@ -155,7 +158,7 @@
                 <span class="min-w-0">
                   <span class="block text-sm font-medium">
                     {scope.label}
-                    {#if scope.required}<span class="ml-1 text-xs font-normal text-zinc-400">required</span>{/if}
+                    {#if scope.required || scope.requiresOptIn}<span class="ml-1 text-xs font-normal text-zinc-400">required</span>{/if}
                   </span>
                   <span class="block text-xs text-zinc-400">{scope.detail}</span>
                 </span>
@@ -167,16 +170,20 @@
         <div class="mt-4 flex items-start gap-2 text-xs text-zinc-500">
           <ShieldCheck size={15} class="mt-0.5 flex-none text-zinc-400" />
           <span>
-            The agent acts as you, including in projects shared with you. It never sees your password.
-            {#if info.connected_scopes}
-              It's already connected; approving replaces its current permissions.
+            {#if isSowahabit}
+              Select the required permission and choose Allow access to connect SowaHabit.
+            {:else}
+              The agent acts as you, including in projects shared with you. It never sees your password.
+              {#if info.connected_scopes}
+                It's already connected; approving replaces its current permissions.
+              {/if}
             {/if}
             You can disconnect it any time in Settings → AI agents.
           </span>
         </div>
 
         <p class="mt-3 text-xs text-zinc-400">
-          Only approve if you just started connecting from this agent. After you decide, you'll be sent to
+          Only approve if you just started connecting from this app. After you decide, you'll be sent to
           <span class="font-mono text-zinc-600 dark:text-zinc-300">{info.redirect}</span>.
         </p>
 
@@ -190,7 +197,7 @@
           </button>
           <button
             onclick={() => decide(true)}
-            disabled={busy}
+            disabled={busy || needsOptIn}
             class="flex-1 rounded-lg bg-brand-600 py-2.5 text-sm font-semibold text-white transition hover:bg-brand-700 disabled:opacity-50"
           >
             {busy ? 'One moment…' : 'Allow access'}
