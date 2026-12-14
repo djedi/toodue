@@ -441,12 +441,6 @@ pub async fn remove(
     let deleted_projects = gone;
     let deleted_ids: Vec<i64> = deleted_projects.iter().map(|(p,)| *p).collect();
     tx.commit().await?;
-    for (pid,) in &detached {
-        let recipients = project_recipients(&st.db.pool, *pid).await;
-        if let Ok(v) = project_json(&st.db.pool, *pid).await {
-            st.hub.publish(recipients, "project.upsert", v);
-        }
-    }
 
     if !files.is_empty() {
         let dir = st.data_dir.join("attachments");
@@ -475,10 +469,13 @@ pub async fn remove(
     for (pid, uid) in member_rows {
         recipients_by_project.entry(pid).or_default().push(uid);
     }
-    if deleted_projects.len() > 32 {
+    if deleted_projects.len() + detached.len() > 32 {
         // A burst of per-project events could overrun the event buffer: ask everyone affected
         // to reload once instead.
         let mut everyone: Vec<i64> = recipients_by_project.into_values().flatten().collect();
+        for (pid,) in &detached {
+            everyone.extend(project_recipients(&st.db.pool, *pid).await);
+        }
         everyone.sort_unstable();
         everyone.dedup();
         st.hub.publish(everyone.clone(), "projects.refresh", json!({}));
@@ -488,6 +485,12 @@ pub async fn remove(
             if let Some(recipients) = recipients_by_project.remove(&pid) {
                 st.hub
                     .publish(recipients, "project.remove", json!({ "id": pid }));
+            }
+        }
+        for (pid,) in &detached {
+            let recipients = project_recipients(&st.db.pool, *pid).await;
+            if let Ok(v) = project_json(&st.db.pool, *pid).await {
+                st.hub.publish(recipients, "project.upsert", v);
             }
         }
     }

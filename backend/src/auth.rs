@@ -573,10 +573,16 @@ pub async fn delete_account(
     verify_password(b.password, hash, "incorrect password").await?;
 
     crate::gcal::teardown_for_user(&st, user.id).await;
-    let files = delete_user_data(&st.db.pool, user.id).await?;
+    let (files, detached) = delete_user_data(&st.db.pool, st.db.kind, user.id).await?;
     let dir = st.data_dir.join("attachments");
     for name in files {
         let _ = tokio::fs::remove_file(dir.join(name)).await;
+    }
+    for pid in detached {
+        let recipients = crate::events::project_recipients(&st.db.pool, pid).await;
+        if let Ok(v) = crate::routes::projects::project_json(&st.db.pool, pid).await {
+            st.hub.publish(recipients, "project.upsert", v);
+        }
     }
     crate::gcal::spawn_orphan_cleanup(&st);
     tracing::info!("deleted account {}", user.id);
@@ -586,12 +592,22 @@ pub async fn delete_account(
 
 /// Removes a user and everything they own in one transaction. Tasks they
 /// created in other people's projects stay with those projects, reassigned to
-/// the project owner. Returns attachment file names to unlink afterwards.
+/// the project owner. Returns attachment file names to unlink afterwards, and the other
+/// people's projects that were detached from the user's projects (to announce).
 pub(crate) async fn delete_user_data(
     pool: &sqlx::AnyPool,
+    kind: crate::db::DbKind,
     user_id: i64,
-) -> Result<Vec<String>, sqlx::Error> {
+) -> Result<(Vec<String>, Vec<i64>), sqlx::Error> {
     let mut tx = pool.begin().await?;
+    // Lock the user's projects first (SQLite: take the writer slot) so nobody can nest a
+    // project under one of them between the detach below and the delete.
+    let lock = if kind == crate::db::DbKind::Postgres {
+        "SELECT id FROM projects WHERE owner_id = $1 FOR UPDATE"
+    } else {
+        "UPDATE projects SET name = name WHERE owner_id = ?"
+    };
+    sqlx::query(lock).bind(user_id).execute(&mut *tx).await?;
     let files: Vec<(String,)> = sqlx::query_as(&*crate::db::sql(
         "SELECT a.stored_name FROM attachments a JOIN tasks t ON t.id = a.task_id \
          JOIN projects p ON p.id = t.project_id \
@@ -611,6 +627,14 @@ pub(crate) async fn delete_user_data(
     .await?;
     // Other people's projects nested under this user's projects move to the top level rather
     // than going down with them.
+    let detached: Vec<(i64,)> = sqlx::query_as(&*crate::db::sql(
+        "SELECT id FROM projects WHERE owner_id <> ? \
+         AND parent_id IN (SELECT id FROM projects WHERE owner_id = ?)",
+    ))
+    .bind(user_id)
+    .bind(user_id)
+    .fetch_all(&mut *tx)
+    .await?;
     sqlx::query(&*crate::db::sql(
         "UPDATE projects SET parent_id = NULL WHERE owner_id <> ? \
          AND parent_id IN (SELECT id FROM projects WHERE owner_id = ?)",
@@ -628,7 +652,10 @@ pub(crate) async fn delete_user_data(
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
-    Ok(files.into_iter().map(|r| r.0).collect())
+    Ok((
+        files.into_iter().map(|r| r.0).collect(),
+        detached.into_iter().map(|r| r.0).collect(),
+    ))
 }
 
 #[cfg(test)]
@@ -730,8 +757,9 @@ mod tests {
         .await
         .unwrap();
 
-        let files = super::delete_user_data(&pool, 1).await.unwrap();
+        let (files, detached) = super::delete_user_data(&pool, crate::db::DbKind::Sqlite, 1).await.unwrap();
         assert_eq!(files, ["own-file"]);
+        assert_eq!(detached, [30]);
 
         let count = |q: &'static str| {
             let pool = pool.clone();

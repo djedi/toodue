@@ -902,6 +902,36 @@ pub async fn update(
         .filter(|new_pid| *new_pid != task.project_id)
         .map(|_| task.project_id);
 
+    // A move takes the whole subtree along. Lock it (Postgres) so concurrent moves and edits
+    // of its subtasks wait, and require access to every project it touches: older data can
+    // hold subtasks in other projects, which must not be pulled somewhere the mover can see.
+    let mut subtree: Vec<i64> = Vec::new();
+    if moved_from.is_some() {
+        let lock = if st.db.kind == crate::db::DbKind::Postgres { " FOR UPDATE" } else { "" };
+        let rows: Vec<(i64, i64)> = sqlx::query_as(&*crate::db::sql(&format!(
+            "{DESCENDANTS} SELECT t.id, t.project_id FROM tasks t WHERE t.id IN (SELECT id FROM d){lock}"
+        )))
+        .bind(id)
+        .fetch_all(&mut *tx)
+        .await?;
+        let mut projects: Vec<i64> = rows.iter().map(|(_, pid)| *pid).collect();
+        projects.sort_unstable();
+        projects.dedup();
+        for pid in projects {
+            let ok: Option<(i64,)> = sqlx::query_as(&*crate::db::sql(
+                "SELECT 1 FROM project_members WHERE project_id = ? AND user_id = ?",
+            ))
+            .bind(pid)
+            .bind(user.id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if ok.is_none() {
+                return Err(ApiError::forbidden());
+            }
+        }
+        subtree = rows.into_iter().map(|(tid, _)| tid).collect();
+    }
+
     let now = now_iso();
     let mut new_name = task.name.clone();
     if let Some(name) = &b.name {
@@ -1051,11 +1081,12 @@ pub async fn update(
     }
 
     // Subtasks, at any depth, follow their parent to a new project.
-    if moved_from.is_some() {
+    if !subtree.is_empty() {
+        let ids: Vec<String> = subtree.iter().map(i64::to_string).collect();
         sqlx::query(&*crate::db::sql(&format!(
-            "{DESCENDANTS} UPDATE tasks SET project_id = ? WHERE id IN (SELECT id FROM d)"
+            "UPDATE tasks SET project_id = ? WHERE id IN ({})",
+            ids.join(",")
         )))
-        .bind(id)
         .bind(new_project_id)
         .execute(&mut *tx)
         .await?;
@@ -1107,15 +1138,8 @@ pub async fn update(
     for sid in &completed_subtasks {
         crate::gcal::spawn_task_sync(&st, *sid);
     }
-    if moved_from.is_some() {
-        let subs: Vec<(i64,)> =
-            sqlx::query_as(&*crate::db::sql(&format!("{DESCENDANTS} SELECT id FROM d")))
-                .bind(id)
-                .fetch_all(&st.db.pool)
-                .await?;
-        for (sid,) in subs {
-            crate::gcal::spawn_task_sync(&st, sid);
-        }
+    for sid in &subtree {
+        crate::gcal::spawn_task_sync(&st, *sid);
     }
     Ok(Json(task))
 }

@@ -496,6 +496,20 @@ mod tests {
             rows().await,
             vec![(1, 11, None), (2, 11, Some(1)), (3, 11, Some(2)), (4, 11, Some(1))]
         );
+        // Older data can hold a subtask in a project the mover can't see: then the move is
+        // refused rather than pulling that subtask along.
+        sqlx::raw_sql(
+            "INSERT INTO users (id, email, name, password_hash, ics_token) VALUES (2, 'p@example.test', 'P', 'x', 'p');
+             INSERT INTO projects (id, name, owner_id) VALUES (12, 'Private', 2);
+             INSERT INTO project_members (project_id, user_id) VALUES (12, 2);
+             INSERT INTO tasks (id, project_id, creator_id, name, parent_id) VALUES (5, 12, 2, 'private', 4);",
+        )
+        .execute(&st.db.pool)
+        .await
+        .unwrap();
+        assert_eq!(patch(1, r#"{"project_id":10}"#).await, StatusCode::FORBIDDEN);
+        sqlx::query("DELETE FROM tasks WHERE id = 5").execute(&st.db.pool).await.unwrap();
+
         // Moving a subtask alone detaches it (with its own subtasks) from its parent.
         assert_eq!(patch(2, r#"{"project_id":10}"#).await, StatusCode::OK);
         assert_eq!(
