@@ -17,7 +17,7 @@ use chrono::{DateTime, Duration, NaiveDate, NaiveDateTime, Utc};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::auth::{now_iso, random_token, AuthUser};
+use crate::auth::{now_iso, random_token, SessionUser};
 use crate::error::{ApiError, ApiResult};
 use crate::events::project_recipients;
 use crate::models::Task;
@@ -79,7 +79,7 @@ fn iso_in(secs: i64) -> String {
 
 pub async fn status(
     State(st): State<AppState>,
-    AuthUser(user): AuthUser,
+    SessionUser(user): SessionUser,
 ) -> ApiResult<Json<Value>> {
     let row: Option<(String,)> = sqlx::query_as(&*crate::db::sql(
         "SELECT calendar_id FROM google_accounts WHERE user_id = ?",
@@ -93,7 +93,7 @@ pub async fn status(
     })))
 }
 
-pub async fn connect(State(st): State<AppState>, AuthUser(user): AuthUser) -> ApiResult<Redirect> {
+pub async fn connect(State(st): State<AppState>, SessionUser(user): SessionUser) -> ApiResult<Redirect> {
     let cfg = config().ok_or_else(|| {
         ApiError::bad_request("Google Calendar sync is not configured on this server")
     })?;
@@ -313,7 +313,7 @@ async fn teardown(st: &AppState, user_id: i64) -> GRes<()> {
 
 pub async fn disconnect(
     State(st): State<AppState>,
-    AuthUser(user): AuthUser,
+    SessionUser(user): SessionUser,
 ) -> ApiResult<Json<Value>> {
     let _ = teardown(&st, user.id).await;
     sqlx::query(&*crate::db::sql(

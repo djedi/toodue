@@ -22,7 +22,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use sqlx::{Any, Transaction};
 
-use crate::auth::{hash_token, now_iso, random_token, AuthUser};
+use crate::auth::{hash_token, now_iso, random_token, SessionUser};
 use crate::error::{ApiError, ApiResult};
 use crate::models::User;
 use crate::AppState;
@@ -273,8 +273,16 @@ pub struct RegisterBody {
 
 pub async fn register(
     State(st): State<AppState>,
+    crate::ratelimit::ClientIp(ip): crate::ratelimit::ClientIp,
     Json(b): Json<RegisterBody>,
 ) -> Result<(StatusCode, Json<Value>), OAuthError> {
+    if !crate::ratelimit::allow(&crate::ratelimit::OAUTH_REGISTER_PER_IP, &ip) {
+        return Err(OAuthError(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "too many client registrations, try again later".into(),
+        ));
+    }
     if b.redirect_uris.is_empty() || b.redirect_uris.len() > 10 {
         return Err(OAuthError::bad(
             "invalid_redirect_uri",
@@ -713,7 +721,7 @@ fn redirect_label(uri: &str) -> String {
 
 pub async fn request_info(
     State(st): State<AppState>,
-    AuthUser(user): AuthUser,
+    SessionUser(user): SessionUser,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
     let req = pending_request(&st, &id).await?;
@@ -742,7 +750,7 @@ pub struct Decision {
 
 pub async fn decide(
     State(st): State<AppState>,
-    AuthUser(user): AuthUser,
+    SessionUser(user): SessionUser,
     Path(id): Path<String>,
     Json(b): Json<Decision>,
 ) -> ApiResult<Json<Value>> {
@@ -1154,7 +1162,7 @@ pub struct Connection {
 
 pub async fn list_connections(
     State(st): State<AppState>,
-    AuthUser(user): AuthUser,
+    SessionUser(user): SessionUser,
 ) -> ApiResult<Json<Vec<Connection>>> {
     let rows = sqlx::query_as::<_, Connection>(&*crate::db::sql(
         "SELECT g.id, c.name AS client_name, c.client_uri, g.scope, g.last_used_at, g.created_at \
@@ -1169,7 +1177,7 @@ pub async fn list_connections(
 
 pub async fn remove_connection(
     State(st): State<AppState>,
-    AuthUser(user): AuthUser,
+    SessionUser(user): SessionUser,
     Path(id): Path<i64>,
 ) -> ApiResult<Json<Value>> {
     // Tokens and codes cascade with the grant.
@@ -1208,6 +1216,20 @@ pub async fn cleanup(st: &AppState) {
         {
             tracing::warn!("oauth cleanup of {table} failed: {e}");
         }
+    }
+    // Dynamically registered clients that never got a grant and have no pending request are
+    // abandoned after a day. Clients with grants (and the built-in rows) are kept.
+    let cutoff = iso_in(Duration::days(-1));
+    if let Err(e) = sqlx::query(&*crate::db::sql(
+        "DELETE FROM oauth_clients WHERE substr(id, 1, 4) = 'tdc_' AND created_at < ? \
+         AND id NOT IN (SELECT client_id FROM oauth_grants) \
+         AND id NOT IN (SELECT client_id FROM oauth_requests)",
+    ))
+    .bind(&cutoff)
+    .execute(&st.db.pool)
+    .await
+    {
+        tracing::warn!("oauth client cleanup failed: {e}");
     }
 }
 

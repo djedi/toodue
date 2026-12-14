@@ -120,6 +120,8 @@ curl -H "Authorization: Bearer $TOODUE_API_KEY" https://app.toodue.com/api/me
 
 See `openapi.yaml` for the canonical endpoints. The legacy `/api/ai/*` aliases remain for compatibility.
 
+API keys work for projects, tasks, comments, attachments, templates and `/api/me`. They can't manage the account: API keys (`/api/api-keys`), OAuth consent and connections (`/api/oauth/*`), calendar feeds and Google Calendar (`/api/me/calendar`, `/api/google/*`), link tokens (`/api/auth/link-token`) and account deletion (`DELETE /api/auth/me`) need a signed-in session and return `401` for an API key.
+
 ## Local stdio MCP script (legacy)
 
 `mcp/toodue-mcp.mjs` is a dependency-free stdio wrapper around the REST API for clients without remote MCP support. Prefer the remote server or `mcp-remote`.

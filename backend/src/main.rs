@@ -7,6 +7,7 @@ mod ics;
 mod mcp;
 mod models;
 mod oauth;
+mod ratelimit;
 mod routes;
 
 use std::net::SocketAddr;
@@ -256,5 +257,8 @@ async fn main() {
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
     tracing::info!("TooDue listening on http://{addr}");
     let listener = tokio::net::TcpListener::bind(addr).await.expect("bind");
-    axum::serve(listener, app).await.expect("server");
+    // Peer addresses feed rate limiting when no reverse proxy sets X-Forwarded-For.
+    axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
+        .await
+        .expect("server");
 }

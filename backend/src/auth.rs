@@ -1,4 +1,5 @@
 use argon2::password_hash::rand_core::OsRng;
+use crate::ratelimit::{self, ClientIp};
 use argon2::password_hash::{PasswordHash, SaltString};
 use argon2::{Argon2, PasswordHasher, PasswordVerifier};
 use axum::extract::{FromRef, FromRequestParts, State};
@@ -63,6 +64,12 @@ pub struct AuthUser(pub User);
 
 #[derive(Clone)]
 pub struct ApiUser(pub User);
+
+/// A signed-in person (session cookie, native session token, or one-use link token), never an
+/// API key. Required for account and security management: API keys, OAuth consent and
+/// connections, calendar links, link tokens, account deletion.
+#[derive(Clone)]
+pub struct SessionUser(pub User);
 
 pub(crate) async fn user_from_bearer(
     st: &AppState,
@@ -132,7 +139,7 @@ pub struct LinkTokenBody {
 
 pub async fn link_token(
     State(st): State<AppState>,
-    AuthUser(user): AuthUser,
+    SessionUser(user): SessionUser,
     Json(b): Json<LinkTokenBody>,
 ) -> ApiResult<Json<serde_json::Value>> {
     if !link_path_allowed(&b.path) {
@@ -195,6 +202,33 @@ async fn user_from_cookie(st: &AppState, headers: &HeaderMap) -> ApiResult<Optio
     Ok(Some(user))
 }
 
+/// Who is making the request. API keys only count when `allow_api_key` is set: they're for
+/// scripts and agents working with tasks and projects, never for managing the account itself.
+async fn authenticate(st: &AppState, parts: &Parts, allow_api_key: bool) -> ApiResult<Option<User>> {
+    if let Some(token) = native_session_token(parts) {
+        if let Some(user) = user_from_session(st, &token).await? {
+            return Ok(Some(user));
+        }
+    }
+    if let Some(user_id) = take_link_token(st, parts) {
+        let user = sqlx::query_as::<_, User>(&*crate::db::sql(
+            "SELECT id, email, name FROM users WHERE id = ?",
+        ))
+        .bind(user_id)
+        .fetch_optional(&st.db.pool)
+        .await?;
+        if let Some(user) = user {
+            return Ok(Some(user));
+        }
+    }
+    if allow_api_key && bearer_token(&parts.headers).is_some() {
+        if let Some(user) = user_from_bearer(st, &parts.headers).await? {
+            return Ok(Some(user));
+        }
+    }
+    user_from_cookie(st, &parts.headers).await
+}
+
 impl<S> FromRequestParts<S> for AuthUser
 where
     AppState: FromRef<S>,
@@ -204,31 +238,26 @@ where
 
     async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
         let st = AppState::from_ref(state);
-        if let Some(token) = native_session_token(parts) {
-            if let Some(user) = user_from_session(&st, &token).await? {
-                return Ok(AuthUser(user));
-            }
-        }
-        if let Some(user_id) = take_link_token(&st, parts) {
-            let user = sqlx::query_as::<_, User>(&*crate::db::sql(
-                "SELECT id, email, name FROM users WHERE id = ?",
-            ))
-            .bind(user_id)
-            .fetch_optional(&st.db.pool)
-            .await?;
-            if let Some(user) = user {
-                return Ok(AuthUser(user));
-            }
-        }
-        if bearer_token(&parts.headers).is_some() {
-            if let Some(user) = user_from_bearer(&st, &parts.headers).await? {
-                return Ok(AuthUser(user));
-            }
-        }
-        if let Some(user) = user_from_cookie(&st, &parts.headers).await? {
-            return Ok(AuthUser(user));
-        }
-        Err(ApiError::unauthorized())
+        authenticate(&st, parts, true)
+            .await?
+            .map(AuthUser)
+            .ok_or_else(ApiError::unauthorized)
+    }
+}
+
+impl<S> FromRequestParts<S> for SessionUser
+where
+    AppState: FromRef<S>,
+    S: Send + Sync,
+{
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        let st = AppState::from_ref(state);
+        authenticate(&st, parts, false)
+            .await?
+            .map(SessionUser)
+            .ok_or_else(ApiError::unauthorized)
     }
 }
 
@@ -294,6 +323,15 @@ async fn hash_password(password: String) -> ApiResult<String> {
     })
     .await
     .map_err(|_| ApiError::internal("could not hash password"))?
+}
+
+/// A real Argon2 hash of a random password, computed once, for checking unknown emails against.
+async fn dummy_password_hash() -> ApiResult<String> {
+    static DUMMY: tokio::sync::OnceCell<String> = tokio::sync::OnceCell::const_new();
+    DUMMY
+        .get_or_try_init(|| hash_password(random_token()))
+        .await
+        .cloned()
 }
 
 async fn verify_password(password: String, hash: String, invalid_msg: &'static str) -> ApiResult<()> {
@@ -369,9 +407,11 @@ pub struct RegisterBody {
 
 pub async fn register(
     State(st): State<AppState>,
+    ClientIp(ip): ClientIp,
     headers: HeaderMap,
     Json(b): Json<RegisterBody>,
 ) -> ApiResult<SessionResponse> {
+    ratelimit::check(&ratelimit::REGISTER_PER_IP, &ip)?;
     let email = b.email.trim().to_lowercase();
     let name = b.name.trim().to_string();
     if name.is_empty() || !email.contains('@') {
@@ -443,17 +483,26 @@ pub struct LoginBody {
 
 pub async fn login(
     State(st): State<AppState>,
+    ClientIp(ip): ClientIp,
     headers: HeaderMap,
     Json(b): Json<LoginBody>,
 ) -> ApiResult<SessionResponse> {
     let email = b.email.trim().to_lowercase();
+    ratelimit::check(&ratelimit::LOGIN_PER_IP, &ip)?;
+    ratelimit::check(&ratelimit::LOGIN_PER_EMAIL, &email)?;
     let row: Option<(i64, String)> = sqlx::query_as(&*crate::db::sql(
         "SELECT id, password_hash FROM users WHERE email = ?",
     ))
     .bind(&email)
     .fetch_optional(&st.db.pool)
     .await?;
-    let (user_id, hash) = row.ok_or_else(|| ApiError::bad_request("invalid email or password"))?;
+    let Some((user_id, hash)) = row else {
+        // Spend the same Argon2 time as a real check, so response timing doesn't reveal which
+        // emails have accounts.
+        let dummy = dummy_password_hash().await?;
+        let _ = verify_password(b.password, dummy, "invalid email or password").await;
+        return Err(ApiError::bad_request("invalid email or password"));
+    };
     verify_password(b.password, hash, "invalid email or password").await?;
     start_session(&st, user_id, wants_native_session(&headers), is_https(&headers)).await
 }
@@ -489,7 +538,7 @@ pub struct DeleteAccountBody {
 pub async fn delete_account(
     State(st): State<AppState>,
     headers: HeaderMap,
-    AuthUser(user): AuthUser,
+    SessionUser(user): SessionUser,
     Json(b): Json<DeleteAccountBody>,
 ) -> ApiResult<AppendHeaders<[(HeaderName, String); 1]>> {
     let (hash,): (String,) = sqlx::query_as(&*crate::db::sql(
@@ -552,6 +601,58 @@ pub(crate) async fn delete_user_data(
 #[cfg(test)]
 mod tests {
     use super::link_path_allowed;
+
+    #[tokio::test]
+    async fn api_keys_work_for_resources_but_not_account_management() {
+        use super::{hash_token, AuthUser, SessionUser};
+        use axum::extract::FromRequestParts;
+        sqlx::any::install_default_drivers();
+        let pool = sqlx::any::AnyPoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::raw_sql(include_str!("schema.sql")).execute(&pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO users (id, email, name, password_hash, ics_token) VALUES (1, 'a@example.test', 'A', 'x', 'a')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO api_keys (user_id, name, prefix, token_hash) VALUES (1, 'script', 'tdue_test', ?)")
+            .bind(hash_token("tdue_testkey"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO sessions (token, user_id, expires_at) VALUES ('sess', 1, '2999-01-01T00:00:00.000Z')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let st = crate::AppState {
+            db: crate::db::Database { pool, kind: crate::db::DbKind::Sqlite },
+            hub: crate::events::Hub::new(),
+            data_dir: std::env::temp_dir(),
+            http: reqwest::Client::new(),
+            oauth_states: Default::default(),
+            link_tokens: Default::default(),
+            sowahabit_secret: None,
+        };
+        let parts = |auth: &str| {
+            let (parts, ()) = axum::http::Request::builder()
+                .uri("/api-keys")
+                .header("authorization", auth)
+                .body(())
+                .unwrap()
+                .into_parts();
+            parts
+        };
+
+        let key = "Bearer tdue_testkey";
+        assert!(AuthUser::from_request_parts(&mut parts(key), &st).await.is_ok());
+        assert!(SessionUser::from_request_parts(&mut parts(key), &st).await.is_err());
+        // A native app's session token still counts as a signed-in person.
+        assert!(SessionUser::from_request_parts(&mut parts("Bearer sess"), &st).await.is_ok());
+    }
 
     #[tokio::test]
     async fn delete_user_data_removes_owned_data_and_keeps_shared_tasks() {

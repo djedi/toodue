@@ -24,6 +24,13 @@ impl ApiError {
         )
     }
 
+    pub fn too_many_requests() -> Self {
+        Self(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many attempts, please wait a few minutes and try again".into(),
+        )
+    }
+
     pub fn not_found() -> Self {
         Self(StatusCode::NOT_FOUND, "not found".into())
     }

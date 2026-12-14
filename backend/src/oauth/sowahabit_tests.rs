@@ -56,8 +56,8 @@ async fn fixture() -> AppState {
     }
 }
 
-fn user() -> AuthUser {
-    AuthUser(User {
+fn user() -> SessionUser {
+    SessionUser(User {
         id: 1,
         email: "one@example.test".into(),
         name: "One".into(),
@@ -231,6 +231,7 @@ async fn enforces_registration_authorization_and_explicit_consent() {
     }
     let attempt = register(
         State(st.clone()),
+        crate::ratelimit::ClientIp("192.0.2.1".into()),
         Json(RegisterBody {
             client_id: Some("sowahabit".into()),
             scope: None,
@@ -243,6 +244,7 @@ async fn enforces_registration_authorization_and_explicit_consent() {
     assert!(attempt.is_err());
     let escalation = register(
         State(st.clone()),
+        crate::ratelimit::ClientIp("192.0.2.1".into()),
         Json(RegisterBody {
             client_id: None,
             scope: Some("read sowahabit_tasks".into()),
@@ -258,6 +260,7 @@ async fn enforces_registration_authorization_and_explicit_consent() {
     failure(escalation, "invalid_scope").await;
     let response = register(
         State(st.clone()),
+        crate::ratelimit::ClientIp("192.0.2.1".into()),
         Json(RegisterBody {
             client_id: None,
             scope: None,
