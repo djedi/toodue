@@ -12,7 +12,8 @@ import {
   queueTaskDelete,
   queueProjectDelete,
   queueProjectPatch,
-  replayQueuedOperations
+  replayQueuedOperations,
+  clearOfflineState
 } from './offlineStore.js';
 
 // The queue as stored, without the per-operation sequence ids.
@@ -338,4 +339,34 @@ test('deleting an unsynced parent keeps an unsynced child that was moved out of 
     'PATCH /projects/2',
     'DELETE /projects/1'
   ]);
+});
+
+test('discarding an unsynced project keeps a subtask whose parent was moved out', async () => {
+  const storage = createMemoryStorage();
+  queueProjectCreate(createOfflineProject({ name: 'Temp' }, { userId: 7, tempId: -90 }), storage);
+  queueTaskCreate(createOfflineTask({ project_id: -90, name: 'Parent' }, { userId: 7, tempId: -91 }), storage);
+  queueTaskCreate(createOfflineTask({ project_id: -90, parent_id: -91, name: 'Child' }, { userId: 7, tempId: -92 }), storage);
+  queueTaskPatch(-91, { project_id: 3 }, storage); // folds into the parent's create
+  queueProjectDelete(-90, storage);
+  assert.deepEqual(
+    queued(storage).map((op) => op.body?.name),
+    ['Parent', 'Child']
+  );
+});
+
+test('a replay still running when the user signs out stops writing to the queue', async () => {
+  const storage = createMemoryStorage();
+  queueTaskCreate(createOfflineTask({ project_id: 1, name: 'Mine' }, { userId: 7, tempId: -1 }), storage);
+  await replayQueuedOperations(
+    {
+      request: async () => {
+        clearOfflineState(storage); // signed out while the POST was in flight
+        queueTaskCreate(createOfflineTask({ project_id: 2, name: 'Next user' }, { userId: 8, tempId: -1 }), storage);
+        return { id: 50 };
+      }
+    },
+    storage
+  );
+  assert.deepEqual(queued(storage).map((op) => [op.tempId, op.body.name]), [[-1, 'Next user']]);
+  assert.equal(storage.getItem('toodue.offline.idMap.v1'), null);
 });

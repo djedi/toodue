@@ -4,6 +4,8 @@ const TEMP_ID_KEY = 'toodue.offline.nextTempId.v1';
 // Temp id -> server id for creates acknowledged by a replay that hasn't finished yet, so a retry
 // can still resolve edits queued against the temporary id.
 const ID_MAP_KEY = 'toodue.offline.idMap.v1';
+// Bumped on sign-out: a replay still running for the previous account must stop writing.
+const EPOCH_KEY = 'toodue.offline.epoch.v1';
 
 function storageOrDefault(storage) {
   return storage ?? globalThis.localStorage;
@@ -42,6 +44,7 @@ export function clearOfflineState(storage) {
   s.removeItem(QUEUE_KEY);
   s.removeItem(TEMP_ID_KEY);
   s.removeItem(ID_MAP_KEY);
+  s.setItem(EPOCH_KEY, String(Number(s.getItem(EPOCH_KEY) || 0) + 1));
 }
 
 export function loadQueue(storage) {
@@ -246,13 +249,23 @@ function unsyncedSubtree(queue, id) {
   return projects;
 }
 
+// Unsynced tasks inside the subtree. A subtask lives wherever its parent does (the server
+// derives it), so follow unsynced parents rather than trusting the subtask's own project_id.
+function unsyncedTasksIn(queue, projects) {
+  const creates = new Map(queue.filter((op) => op.type === 'task.create').map((op) => [op.tempId, op]));
+  const projectOf = (op, seen = new Set()) => {
+    const parent = creates.get(op.body?.parent_id);
+    if (parent && !seen.has(op.tempId)) return projectOf(parent, seen.add(op.tempId));
+    return op.body?.project_id;
+  };
+  return new Set([...creates.values()].filter((op) => projects.has(projectOf(op))).map((op) => op.tempId));
+}
+
 // True when a queued move crosses the subtree's edge: something moved in (discarding would
 // leave the move pointing at an id that will never exist) or something moved out (discarding
 // would lose it). Either way the server must replay the moves and then cascade the delete.
 function hasOutsideReferences(queue, projects) {
-  const tasks = new Set(
-    queue.filter((op) => op.type === 'task.create' && projects.has(op.body?.project_id)).map((op) => op.tempId)
-  );
+  const tasks = unsyncedTasksIn(queue, projects);
   return queue.some((op) => {
     if (op.type === 'task.patch' && op.body?.project_id !== undefined) {
       return projects.has(op.body.project_id) !== tasks.has(op.id);
@@ -266,9 +279,7 @@ function hasOutsideReferences(queue, projects) {
 
 function dropUnsyncedProject(queue, id) {
   const projects = unsyncedSubtree(queue, id);
-  const tasks = new Set(
-    queue.filter((op) => op.type === 'task.create' && projects.has(op.body?.project_id)).map((op) => op.tempId)
-  );
+  const tasks = unsyncedTasksIn(queue, projects);
   return dropTaskOps(queue, tasks).filter((op) => {
     if (op.type === 'project.create') return op.inFlight || !projects.has(op.tempId);
     if (op.type === 'project.patch' || op.type === 'project.delete') return !projects.has(op.id);
@@ -397,6 +408,8 @@ async function replayLocked(client, storage) {
   saveQueue(initial.map(({ inFlight, ...op }) => (op.seq ? op : { ...op, seq: newSeq() })), storage);
 
   const s = storageOrDefault(storage);
+  const epoch = s.getItem(EPOCH_KEY);
+  const signedOut = () => s.getItem(EPOCH_KEY) !== epoch;
   const idMap = new Map(safeJsonParse(s.getItem(ID_MAP_KEY), []));
   let replayed = 0;
   for (;;) {
@@ -409,11 +422,13 @@ async function replayLocked(client, storage) {
     try {
       await replayOperation(op, client, idMap);
     } catch (err) {
+      if (signedOut()) throw err;
       const current = loadQueue(storage);
       for (const item of current) if (item.seq === op.seq) delete item.inFlight;
       saveQueue(current, storage);
       throw err;
     }
+    if (signedOut()) return { replayed }; // the queue now belongs to someone else
     replayed += 1;
     // Acknowledge against the current queue, keeping anything queued meanwhile, and persist
     // resolved server ids so a later failure doesn't leave dangling negative temp ids.

@@ -101,6 +101,12 @@ fn is_disallowed_ip(ip: IpAddr) -> bool {
                 || v4.is_multicast()
                 // Carrier-grade NAT (100.64.0.0/10)
                 || (a == 100 && (64..=127).contains(&b))
+                // "This network" (0.0.0.0/8), IETF protocol assignments (192.0.0.0/24),
+                // benchmarking (198.18.0.0/15), and reserved (240.0.0.0/4)
+                || a == 0
+                || (a == 192 && b == 0 && v4.octets()[2] == 0)
+                || (a == 198 && (b == 18 || b == 19))
+                || a >= 240
         }
         IpAddr::V6(v6) => {
             if let Some(v4) = v6.to_ipv4_mapped() {
@@ -1192,6 +1198,50 @@ pub async fn cleanup(st: &AppState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn narrowed_consent_stays_narrow_after_rewidening() {
+        sqlx::any::install_default_drivers();
+        let pool = sqlx::any::AnyPoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::raw_sql(include_str!("schema.sql")).execute(&pool).await.unwrap();
+        sqlx::raw_sql(
+            "INSERT INTO users (id, email, name, password_hash, ics_token) VALUES (1, 'a@example.test', 'A', 'x', 'a');
+             INSERT INTO oauth_clients (id, name, redirect_uris) VALUES ('tdc_x', 'X', '[]');
+             INSERT INTO oauth_grants (id, user_id, client_id, scope) VALUES (5, 1, 'tdc_x', 'read write delete');
+             INSERT INTO oauth_tokens (token_hash, grant_id, kind, scope, expires_at) VALUES
+               ('acc', 5, 'access', 'read write delete', '2999-01-01T00:00:00.000Z'),
+               ('ref', 5, 'refresh', 'write', '2999-01-01T00:00:00.000Z');
+             INSERT INTO oauth_codes (code_hash, grant_id, redirect_uri, code_challenge, scope, expires_at) VALUES
+               ('code', 5, 'https://example.test/cb', 'c', 'read write', '2999-01-01T00:00:00.000Z');",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // Narrow to read, then widen back to everything.
+        for scope in ["read", "read write delete"] {
+            let mut tx = pool.begin().await.unwrap();
+            narrow_grant_credentials(&mut tx, 5, scope).await.unwrap();
+            tx.commit().await.unwrap();
+        }
+        let tokens: Vec<(String, String)> =
+            sqlx::query_as("SELECT token_hash, scope FROM oauth_tokens ORDER BY token_hash")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        // The write-only refresh token had nothing left after narrowing, so it's gone.
+        assert_eq!(tokens, vec![("acc".into(), "read".into())]);
+        let codes: Vec<(String,)> = sqlx::query_as("SELECT scope FROM oauth_codes")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(codes, vec![("read".into(),)]);
+        assert_eq!(clamp_scope("write read", "read delete"), "read");
+    }
 
     #[test]
     fn pkce_matches_rfc7636_example() {

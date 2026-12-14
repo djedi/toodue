@@ -821,7 +821,7 @@ pub async fn create(
 
 /// Distinguish a field that was omitted (`None`, leave unchanged) from one sent as
 /// JSON `null` (`Some(None)`, clear it). Plain `Option<Option<T>>` maps both to `None`.
-fn nullable<'de, D, T>(d: D) -> Result<Option<Option<T>>, D::Error>
+pub(crate) fn nullable<'de, D, T>(d: D) -> Result<Option<Option<T>>, D::Error>
 where
     D: serde::Deserializer<'de>,
     T: Deserialize<'de>,

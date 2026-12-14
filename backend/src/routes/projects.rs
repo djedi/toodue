@@ -142,7 +142,8 @@ pub async fn create(
 pub struct UpdateProject {
     pub name: Option<String>,
     pub color: Option<String>,
-    #[serde(default)]
+    /// Omitted: leave as is. `null`: move to the top level.
+    #[serde(default, deserialize_with = "crate::routes::tasks::nullable")]
     pub parent_id: Option<Option<i64>>,
 }
 

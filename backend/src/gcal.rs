@@ -187,12 +187,6 @@ pub async fn callback(
 
     // Reconnecting: clean up the previous calendar, channel, and stale event mappings first.
     let _ = teardown(&st, user_id).await;
-    sqlx::query(&*crate::db::sql(
-        "DELETE FROM gcal_events WHERE user_id = ?",
-    ))
-    .bind(user_id)
-    .execute(&st.db.pool)
-    .await?;
 
     let primary: Value = st
         .http
@@ -237,6 +231,13 @@ pub async fn callback(
         })?
         .to_string();
 
+    // Switch to the new calendar and forget the old calendar's event mappings together, only
+    // once the new calendar exists: a failed reconnect leaves the old setup intact.
+    let mut tx = st.db.pool.begin().await?;
+    sqlx::query(&*crate::db::sql("DELETE FROM gcal_events WHERE user_id = ?"))
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
     sqlx::query(&*crate::db::sql(
         "INSERT INTO google_accounts (user_id, access_token, refresh_token, token_expires_at, calendar_id, time_zone) \
          VALUES (?, ?, ?, ?, ?, ?) \
@@ -252,8 +253,9 @@ pub async fn callback(
     .bind(&expires_at)
     .bind(&calendar_id)
     .bind(&tz)
-    .execute(&st.db.pool)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
 
     let st2 = st.clone();
     tokio::spawn(async move {
