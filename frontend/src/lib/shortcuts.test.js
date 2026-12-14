@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { resolveShortcut, isTypingTarget } from './shortcuts.js';
+import { resolveShortcut, isTypingTarget, resolveTaskKey } from './shortcuts.js';
 
 test('Q and N open the new-task composer', () => {
   assert.deepEqual(resolveShortcut({ key: 'q' }), { type: 'quickAdd' });
@@ -47,4 +47,32 @@ test('the sidebar Add task button shows its Q shortcut', () => {
   const source = readFileSync(new URL('./components/Sidebar.svelte', import.meta.url), 'utf8');
   assert.match(source, /aria-keyshortcuts="Q"/);
   assert.match(source, /<kbd[^>]*>Q<\/kbd>/);
+});
+
+test('J and K move the task highlight', () => {
+  assert.deepEqual(resolveShortcut({ key: 'j' }), { type: 'move', step: 1 });
+  assert.deepEqual(resolveShortcut({ key: 'k' }), { type: 'move', step: -1 });
+  assert.equal(resolveShortcut({ key: 'j' }, { typing: true }), null);
+});
+
+test('keys on a highlighted task map to row actions', () => {
+  assert.deepEqual(resolveTaskKey({ key: 'Enter' }), { type: 'open' });
+  assert.deepEqual(resolveTaskKey({ key: 'o' }), { type: 'open' });
+  assert.deepEqual(resolveTaskKey({ key: 'e' }), { type: 'complete' });
+  assert.deepEqual(resolveTaskKey({ key: 'x' }), { type: 'select' });
+  assert.deepEqual(resolveTaskKey({ key: '#' }), { type: 'delete' });
+  assert.deepEqual(resolveTaskKey({ key: 'Delete' }), { type: 'delete' });
+  assert.deepEqual(resolveTaskKey({ key: '2' }), { type: 'priority', priority: 2 });
+  assert.deepEqual(resolveTaskKey({ key: 't' }), { type: 'due', days: 0 });
+  assert.deepEqual(resolveTaskKey({ key: 'T' }), { type: 'due', days: 1 });
+  assert.deepEqual(resolveTaskKey({ key: 'Escape' }), { type: 'clear' });
+  assert.equal(resolveTaskKey({ key: '5' }), null);
+  assert.equal(resolveTaskKey({ key: 'j' }), null);
+});
+
+test('row actions yield to G sequences, modifiers, and held keys', () => {
+  assert.equal(resolveTaskKey({ key: 't' }, { pendingG: true }), null);
+  assert.equal(resolveTaskKey({ key: 'e', metaKey: true }), null);
+  assert.equal(resolveTaskKey({ key: 'e', repeat: true }), null);
+  assert.equal(resolveTaskKey({ key: '#', repeat: true }), null);
 });

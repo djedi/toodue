@@ -1,6 +1,7 @@
 <script>
-  import { ui, completeTask, deleteTask, projectById, toast, startSelection, toggleSelected } from '../state.svelte.js';
-  import { dayLabel, fmtTime, isOverdue, todayStr } from '../dates.js';
+  import { ui, completeTask, deleteTask, updateTask, projectById, toast, startSelection, toggleSelected } from '../state.svelte.js';
+  import { resolveTaskKey, goState, neighborRow, focusRow } from '../shortcuts.js';
+  import { addDays, dayLabel, fmtTime, isOverdue, todayStr } from '../dates.js';
   import { repeatLabel } from '../recurrence.js';
   import { untrack } from 'svelte';
   import {
@@ -200,6 +201,62 @@
     }
   }
 
+  /* ---------- keyboard (Gmail-style J/K highlight, then act on the row) ---------- */
+  let rowEl = $state(null);
+  let refocusAfterModal = false;
+
+  // Coming back from the task opened with the keyboard keeps its row highlighted.
+  $effect(() => {
+    if (!ui.openTaskId && refocusAfterModal) {
+      refocusAfterModal = false;
+      if (rowEl?.isConnected) focusRow(rowEl);
+    }
+  });
+
+  // The row is about to leave the list: hand the highlight to its neighbour.
+  function passHighlight() {
+    const next = neighborRow(rowEl);
+    if (next) focusRow(next);
+    else rowEl?.blur();
+  }
+
+  function rowKeydown(e) {
+    if (e.target !== e.currentTarget) return;
+    if (ui.selecting && e.key === ' ') {
+      e.preventDefault();
+      open(e);
+      return;
+    }
+    const action = resolveTaskKey(e, { pendingG: goState.pending });
+    if (!action) return;
+    if (action.type === 'clear') {
+      // Escape also ends a selection (SelectionBar listens on the window), so leave it unhandled.
+      if (!ui.selecting) rowEl?.blur();
+      return;
+    }
+    e.preventDefault();
+    if (action.type === 'open') {
+      if (!ui.selecting) refocusAfterModal = true;
+      open(e);
+    } else if (action.type === 'select') {
+      if (ui.selecting) toggleSelected(task);
+      else startSelection(task);
+    } else if (action.type === 'complete') {
+      if (!task.completed_at && !checking) passHighlight();
+      toggle(e);
+    } else if (action.type === 'delete') {
+      if (!confirm('Delete this task?')) return;
+      passHighlight();
+      remove(e);
+    } else if (action.type === 'priority') {
+      updateTask(task.id, { priority: action.priority }).catch((err) => toast(err.message));
+    } else if (action.type === 'due') {
+      const due_date = addDays(todayStr(), action.days);
+      updateTask(task.id, { due_date }).catch((err) => toast(err.message));
+      toast(`Scheduled for ${dayLabel(due_date).toLowerCase()}`);
+    }
+  }
+
   const project = $derived(projectById(task.project_id));
   const dateColor = $derived(
     isOverdue(task.due_date)
@@ -230,7 +287,10 @@
     role="button"
     tabindex="0"
     onclick={open}
-    onkeydown={(e) => e.target === e.currentTarget && (e.key === 'Enter' || (ui.selecting && e.key === ' ')) && (e.preventDefault(), open(e))}
+    bind:this={rowEl}
+    data-task-row
+    aria-keyshortcuts="E X T Shift+T 1 2 3 4 #"
+    onkeydown={rowKeydown}
     oncontextmenu={(e) => holdTimer && e.preventDefault()}
     aria-pressed={ui.selecting ? selected : undefined}
     ontouchstart={onTouchStart}
@@ -238,7 +298,7 @@
     ontouchend={onTouchEnd}
     ontouchcancel={onTouchEnd}
     style="transform: translateX({offset}px); transition: {dragging ? 'none' : 'transform 180ms ease'}; touch-action: pan-y pinch-zoom; -webkit-touch-callout: none; -webkit-user-select: none"
-    class="group relative flex w-full cursor-pointer gap-3 border-b border-zinc-100 px-1 py-2.5 text-left dark:border-zinc-800/70 {selected
+    class="task-row group relative flex w-full cursor-pointer gap-3 border-b border-zinc-100 px-1 py-2.5 text-left dark:border-zinc-800/70 {selected
       ? 'bg-brand-50 dark:bg-brand-950/40'
       : 'bg-white dark:bg-zinc-950'}"
   >
@@ -317,3 +377,13 @@
     </div>
   </div>
 </li>
+
+<style>
+  /* Keyboard highlight: a brand outline plus a soft tint, clear without shifting layout. */
+  .task-row:focus { outline: none; }
+  .task-row:focus-visible {
+    background: color-mix(in oklab, var(--color-brand-500) 8%, transparent);
+    box-shadow: inset 0 0 0 2px var(--color-brand-500);
+    border-radius: 0.5rem;
+  }
+</style>

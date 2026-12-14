@@ -21,7 +21,7 @@
   import { getPullRefreshState } from './lib/pullRefresh.js';
   import { getQuickAddDefaults } from './lib/quickAdd.js';
   import { todayStr } from './lib/dates.js';
-  import { resolveShortcut, isTypingTarget } from './lib/shortcuts.js';
+  import { resolveShortcut, isTypingTarget, goState, moveTaskFocus } from './lib/shortcuts.js';
 
   boot();
 
@@ -107,7 +107,6 @@
   }
 
   // "G" waits briefly for the view letter that follows it.
-  let pendingG = false;
   let pendingGTimer;
 
   function onShortcutKeydown(e) {
@@ -115,14 +114,16 @@
     const modalOpen =
       Boolean(ui.quickAdd || ui.openTaskId || ui.showSettings || ui.showShortcuts) ||
       Boolean(document.querySelector('.fixed.inset-0.bg-black\\/40'));
-    const action = resolveShortcut(e, { typing: isTypingTarget(e.target), modalOpen, pendingG });
+    const action = resolveShortcut(e, { typing: isTypingTarget(e.target), modalOpen, pendingG: goState.pending });
     clearTimeout(pendingGTimer);
-    pendingG = false;
+    goState.pending = false;
     if (!action) return;
     e.preventDefault();
     if (action.type === 'pendingG') {
-      pendingG = true;
-      pendingGTimer = setTimeout(() => (pendingG = false), 1500);
+      goState.pending = true;
+      pendingGTimer = setTimeout(() => (goState.pending = false), 1500);
+    } else if (action.type === 'move') {
+      moveTaskFocus(action.step);
     } else if (action.type === 'quickAdd') {
       if (ui.selecting) return;
       openQuickAdd();
