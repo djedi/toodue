@@ -573,12 +573,22 @@ pub async fn delete_account(
     verify_password(b.password, hash, "incorrect password").await?;
 
     crate::gcal::teardown_for_user(&st, user.id).await;
-    let (files, detached) = delete_user_data(&st.db.pool, st.db.kind, user.id).await?;
+    let DeletedAccount { files, detached_projects: detached, orphan_task_projects } =
+        delete_user_data(&st.db.pool, st.db.kind, user.id).await?;
     crate::routes::projects::spawn_unlink_unreferenced(
         st.db.pool.clone(),
         st.data_dir.join("attachments"),
         files,
     );
+    let mut orphan_members = Vec::new();
+    for pid in &orphan_task_projects {
+        orphan_members.extend(crate::events::project_recipients(&st.db.pool, *pid).await);
+    }
+    if !orphan_members.is_empty() {
+        orphan_members.sort_unstable();
+        orphan_members.dedup();
+        st.hub.publish(orphan_members, "tasks.refresh", serde_json::json!({}));
+    }
     if detached.len() > 32 {
         // Too many for individual events (the buffer could overflow): one refresh instead.
         let mut everyone = Vec::new();
@@ -603,15 +613,23 @@ pub async fn delete_account(
     Ok(AppendHeaders([(header::SET_COOKIE, cookie)]))
 }
 
+pub(crate) struct DeletedAccount {
+    /// Attachment files to unlink (if nothing references them any more).
+    pub files: Vec<String>,
+    /// Other people's projects that were nested in the user's and moved to the top level.
+    pub detached_projects: Vec<i64>,
+    /// Projects holding subtasks whose parent task was deleted (they were detached).
+    pub orphan_task_projects: Vec<i64>,
+}
+
 /// Removes a user and everything they own in one transaction. Tasks they
 /// created in other people's projects stay with those projects, reassigned to
-/// the project owner. Returns attachment file names to unlink afterwards, and the other
-/// people's projects that were detached from the user's projects (to announce).
+/// the project owner. Returns what to clean up and announce afterwards.
 pub(crate) async fn delete_user_data(
     pool: &sqlx::AnyPool,
     kind: crate::db::DbKind,
     user_id: i64,
-) -> Result<(Vec<String>, Vec<i64>), sqlx::Error> {
+) -> Result<DeletedAccount, sqlx::Error> {
     let mut tx = pool.begin().await?;
     // Lock the user's projects first (SQLite: take the writer slot) so nobody can nest a
     // project under one of them between the detach below and the delete.
@@ -669,6 +687,15 @@ pub(crate) async fn delete_user_data(
     .await?;
     // Subtasks in surviving projects whose parent task is in one of the user's projects (older
     // data) are detached so the task cascade doesn't take them.
+    let orphan_projects: Vec<(i64,)> = sqlx::query_as(&*crate::db::sql(
+        "SELECT DISTINCT project_id FROM tasks \
+         WHERE project_id NOT IN (SELECT id FROM projects WHERE owner_id = ?) \
+         AND parent_id IN (SELECT t.id FROM tasks t JOIN projects p ON p.id = t.project_id WHERE p.owner_id = ?)",
+    ))
+    .bind(user_id)
+    .bind(user_id)
+    .fetch_all(&mut *tx)
+    .await?;
     sqlx::query(&*crate::db::sql(
         "UPDATE tasks SET parent_id = NULL \
          WHERE project_id NOT IN (SELECT id FROM projects WHERE owner_id = ?) \
@@ -687,10 +714,11 @@ pub(crate) async fn delete_user_data(
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
-    Ok((
-        files.into_iter().map(|r| r.0).collect(),
-        detached.into_iter().map(|r| r.0).collect(),
-    ))
+    Ok(DeletedAccount {
+        files: files.into_iter().map(|r| r.0).collect(),
+        detached_projects: detached.into_iter().map(|r| r.0).collect(),
+        orphan_task_projects: orphan_projects.into_iter().map(|r| r.0).collect(),
+    })
 }
 
 #[cfg(test)]
@@ -793,9 +821,10 @@ mod tests {
         .await
         .unwrap();
 
-        let (files, detached) = super::delete_user_data(&pool, crate::db::DbKind::Sqlite, 1).await.unwrap();
-        assert_eq!(files, ["own-file"]);
-        assert_eq!(detached, [30]);
+        let deleted = super::delete_user_data(&pool, crate::db::DbKind::Sqlite, 1).await.unwrap();
+        assert_eq!(deleted.files, ["own-file"]);
+        assert_eq!(deleted.detached_projects, [30]);
+        assert_eq!(deleted.orphan_task_projects, [20]);
 
         let count = |q: &'static str| {
             let pool = pool.clone();

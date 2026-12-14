@@ -685,12 +685,15 @@ pub async fn detail(
     let task = fetch_task(&st.db.pool, id).await?;
     require_member(&st.db.pool, user.id, task.project_id).await?;
 
+    // Only subtasks in projects the caller can see (older data can hold some elsewhere).
     let sql = format!(
         "SELECT {TASK_COLS} FROM tasks t WHERE t.parent_id = ? \
+         AND t.project_id IN (SELECT project_id FROM project_members WHERE user_id = ?) \
          ORDER BY t.completed_at IS NOT NULL, t.sort_order, t.id"
     );
     let subtasks = sqlx::query_as::<_, Task>(&*crate::db::sql(&sql))
         .bind(id)
+        .bind(user.id)
         .fetch_all(&st.db.pool)
         .await?;
 
@@ -755,13 +758,43 @@ pub async fn create(
         Some(pid) => Some(fetch_task(&st.db.pool, pid).await?),
         None => None,
     };
+    let mut tx = st.db.pool.begin().await?;
     let project_id = match &parent {
-        Some(p) => p.project_id,
+        // Read the parent's project under a lock held until the insert commits: a concurrent
+        // move of the parent either finishes first (and we follow it) or waits for us.
+        Some(p) => {
+            if st.db.kind == crate::db::DbKind::Postgres {
+                sqlx::query_as::<_, (i64,)>("SELECT project_id FROM tasks WHERE id = $1 FOR SHARE")
+                    .bind(p.id)
+                    .fetch_optional(&mut *tx)
+                    .await?
+            } else {
+                sqlx::query("UPDATE tasks SET updated_at = updated_at WHERE id = ?")
+                    .bind(p.id)
+                    .execute(&mut *tx)
+                    .await?;
+                sqlx::query_as::<_, (i64,)>("SELECT project_id FROM tasks WHERE id = ?")
+                    .bind(p.id)
+                    .fetch_optional(&mut *tx)
+                    .await?
+            }
+            .ok_or_else(ApiError::not_found)?
+            .0
+        }
         None => b
             .project_id
             .ok_or_else(|| ApiError::bad_request("project_id is required"))?,
     };
-    require_member(&st.db.pool, user.id, project_id).await?;
+    let member: Option<(i64,)> = sqlx::query_as(&*crate::db::sql(
+        "SELECT 1 FROM project_members WHERE project_id = ? AND user_id = ?",
+    ))
+    .bind(project_id)
+    .bind(user.id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if member.is_none() {
+        return Err(ApiError::forbidden());
+    }
 
     if let Some(d) = &b.due_date {
         validate_date(d)?;
@@ -805,8 +838,9 @@ pub async fn create(
     .bind(&repeat_anchor)
     .bind(priority)
     .bind(project_id)
-    .fetch_one(&st.db.pool)
+    .fetch_one(&mut *tx)
     .await?;
+    tx.commit().await?;
 
     let task = fetch_task(&st.db.pool, id).await?;
     publish_task(&st, &task).await;
@@ -908,6 +942,15 @@ pub async fn update(
     let mut subtree: Vec<i64> = Vec::new();
     let mut source_projects: Vec<i64> = Vec::new();
     if moved_from.is_some() {
+        // A subtask moved on its own leaves its parent, whose viewers must reload too.
+        if let Some(parent_id) = task.parent_id {
+            let parent: Option<(i64,)> =
+                sqlx::query_as(&*crate::db::sql("SELECT project_id FROM tasks WHERE id = ?"))
+                    .bind(parent_id)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            source_projects.extend(parent.map(|(p,)| p));
+        }
         let read = |lock: &'static str| {
             format!("{DESCENDANTS} SELECT t.id, t.project_id FROM tasks t WHERE t.id IN (SELECT id FROM d) ORDER BY t.id{lock}")
         };

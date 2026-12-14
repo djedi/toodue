@@ -444,6 +444,12 @@ pub async fn remove(
     }
     // Older data can hold a subtask outside the deleted projects under a task inside them; it
     // must not go down with its parent through the task cascade.
+    let orphan_projects: Vec<(i64,)> = sqlx::query_as(&format!(
+        "SELECT DISTINCT project_id FROM tasks WHERE project_id NOT IN ({doomed}) \
+         AND parent_id IN (SELECT id FROM tasks WHERE project_id IN ({doomed}))"
+    ))
+    .fetch_all(&mut *tx)
+    .await?;
     sqlx::query(&format!(
         "UPDATE tasks SET parent_id = NULL WHERE project_id NOT IN ({doomed}) \
          AND parent_id IN (SELECT id FROM tasks WHERE project_id IN ({doomed}))"
@@ -504,6 +510,16 @@ pub async fn remove(
                 st.hub.publish(recipients, "project.upsert", v);
             }
         }
+    }
+    // Their members still show those subtasks under the deleted parent: reload them.
+    let mut orphan_members = Vec::new();
+    for (pid,) in &orphan_projects {
+        orphan_members.extend(project_recipients(&st.db.pool, *pid).await);
+    }
+    if !orphan_members.is_empty() {
+        orphan_members.sort_unstable();
+        orphan_members.dedup();
+        st.hub.publish(orphan_members, "tasks.refresh", json!({}));
     }
     crate::gcal::spawn_orphan_cleanup(&st);
     Ok(Json(json!({ "ok": true, "deleted": deleted_ids })))

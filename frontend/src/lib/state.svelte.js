@@ -577,12 +577,20 @@ function projectTask(id) {
   if (deletedTaskIds.has(id)) return;
   if (t.completed_at) data.tasks = data.tasks.filter((x) => x.id !== id);
   else upsert(data.tasks, t);
-  // Subtasks live in their parent's project; follow a (pending or confirmed) move locally so they
-  // don't vanish from both project lists. Re-projection after a failure moves them back.
+  // Subtasks, at every level, live in their parent's project; follow a (pending or confirmed)
+  // move locally so they don't vanish from both project lists. Re-projection after a failure
+  // moves them back.
+  followParent(id, t.project_id);
+}
+
+function followParent(parentId, projectId) {
   for (const child of data.tasks) {
-    if (child.parent_id !== id || child.project_id === t.project_id) continue;
+    if (child.parent_id !== parentId || child.project_id === projectId) continue;
     if (taskEdits.has(child.id)) projectTask(child.id); // its own projection picks up the parent's project
-    else child.project_id = t.project_id;
+    else {
+      child.project_id = projectId;
+      followParent(child.id, projectId);
+    }
   }
 }
 
