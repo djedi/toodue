@@ -685,12 +685,15 @@ pub async fn detail(
     let task = fetch_task(&st.db.pool, id).await?;
     require_member(&st.db.pool, user.id, task.project_id).await?;
 
+    // Only subtasks in projects the caller can see (older data can hold some elsewhere).
     let sql = format!(
         "SELECT {TASK_COLS} FROM tasks t WHERE t.parent_id = ? \
+         AND t.project_id IN (SELECT project_id FROM project_members WHERE user_id = ?) \
          ORDER BY t.completed_at IS NOT NULL, t.sort_order, t.id"
     );
     let subtasks = sqlx::query_as::<_, Task>(&*crate::db::sql(&sql))
         .bind(id)
+        .bind(user.id)
         .fetch_all(&st.db.pool)
         .await?;
 
@@ -755,13 +758,81 @@ pub async fn create(
         Some(pid) => Some(fetch_task(&st.db.pool, pid).await?),
         None => None,
     };
+    let mut tx = st.db.pool.begin().await?;
     let project_id = match &parent {
-        Some(p) => p.project_id,
-        None => b
-            .project_id
-            .ok_or_else(|| ApiError::bad_request("project_id is required"))?,
+        // Read the parent's project under a lock held until the insert commits: a concurrent
+        // move of the parent either finishes first (and we follow it) or waits for us.
+        Some(p) => {
+            if st.db.kind == crate::db::DbKind::Postgres {
+                // Same lock order as project deletion (project, then task) so the two can't
+                // deadlock: lock the parent's project, then the parent. If the parent moved in
+                // between, start over in a fresh transaction so no lock is held while retrying.
+                let mut found = None;
+                for _ in 0..5 {
+                    let Some((pid,)) = sqlx::query_as::<_, (i64,)>(
+                        "SELECT project_id FROM tasks WHERE id = $1",
+                    )
+                    .bind(p.id)
+                    .fetch_optional(&mut *tx)
+                    .await?
+                    else {
+                        break;
+                    };
+                    sqlx::query("SELECT id FROM projects WHERE id = $1 FOR KEY SHARE")
+                        .bind(pid)
+                        .execute(&mut *tx)
+                        .await?;
+                    let now: Option<(i64,)> =
+                        sqlx::query_as("SELECT project_id FROM tasks WHERE id = $1 FOR SHARE")
+                            .bind(p.id)
+                            .fetch_optional(&mut *tx)
+                            .await?;
+                    if now == Some((pid,)) || now.is_none() {
+                        found = now;
+                        break;
+                    }
+                    tx.rollback().await?;
+                    tx = st.db.pool.begin().await?;
+                }
+                found
+            } else {
+                sqlx::query("UPDATE tasks SET updated_at = updated_at WHERE id = ?")
+                    .bind(p.id)
+                    .execute(&mut *tx)
+                    .await?;
+                sqlx::query_as::<_, (i64,)>("SELECT project_id FROM tasks WHERE id = ?")
+                    .bind(p.id)
+                    .fetch_optional(&mut *tx)
+                    .await?
+            }
+            .ok_or_else(ApiError::not_found)?
+            .0
+        }
+        None => {
+            let pid = b
+                .project_id
+                .ok_or_else(|| ApiError::bad_request("project_id is required"))?;
+            if st.db.kind == crate::db::DbKind::Sqlite {
+                // Take SQLite's writer slot before reading, so a concurrent write can't make
+                // this transaction's later insert fail to upgrade.
+                sqlx::query("UPDATE projects SET name = name WHERE id = ?")
+                    .bind(pid)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            pid
+        }
     };
-    require_member(&st.db.pool, user.id, project_id).await?;
+    let member: Option<(i64,)> = sqlx::query_as(&*crate::db::sql(
+        "SELECT 1 FROM project_members WHERE project_id = ? AND user_id = ?",
+    ))
+    .bind(project_id)
+    .bind(user.id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if member.is_none() {
+        return Err(ApiError::forbidden());
+    }
 
     if let Some(d) = &b.due_date {
         validate_date(d)?;
@@ -805,8 +876,9 @@ pub async fn create(
     .bind(&repeat_anchor)
     .bind(priority)
     .bind(project_id)
-    .fetch_one(&st.db.pool)
+    .fetch_one(&mut *tx)
     .await?;
+    tx.commit().await?;
 
     let task = fetch_task(&st.db.pool, id).await?;
     publish_task(&st, &task).await;
@@ -901,6 +973,81 @@ pub async fn update(
         .project_id
         .filter(|new_pid| *new_pid != task.project_id)
         .map(|_| task.project_id);
+    if moved_from.is_some() && b.completed == Some(true) {
+        // Completing a repeating task creates its next occurrence in its project; mixing that
+        // with a move in one request would split the new occurrence from its subtasks.
+        return Err(ApiError::bad_request(
+            "move a task and complete it in separate requests",
+        ));
+    }
+
+    // A move takes the whole subtree along. Lock it (Postgres) so concurrent moves and edits
+    // of its subtasks wait, and require access to every project it touches: older data can
+    // hold subtasks in other projects, which must not be pulled somewhere the mover can see.
+    let mut subtree: Vec<i64> = Vec::new();
+    let mut source_projects: Vec<i64> = Vec::new();
+    if moved_from.is_some() {
+        // A subtask moved on its own leaves its parent, whose viewers must reload too.
+        if let Some(parent_id) = task.parent_id {
+            let parent: Option<(i64,)> =
+                sqlx::query_as(&*crate::db::sql("SELECT project_id FROM tasks WHERE id = ?"))
+                    .bind(parent_id)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            source_projects.extend(parent.map(|(p,)| p));
+        }
+        let read = |lock: &'static str| {
+            format!("{DESCENDANTS} SELECT t.id, t.project_id FROM tasks t WHERE t.id IN (SELECT id FROM d) ORDER BY t.id{lock}")
+        };
+        let mut rows: Vec<(i64, i64)> = sqlx::query_as(&*crate::db::sql(&read("")))
+            .bind(id)
+            .fetch_all(&mut *tx)
+            .await?;
+        if st.db.kind == crate::db::DbKind::Postgres {
+            // Lock what we found, then re-read in a fresh statement: a concurrent move of a
+            // subtask may have committed while we waited. Repeat until the tree is stable.
+            loop {
+                if !rows.is_empty() {
+                    let ids: Vec<String> = rows.iter().map(|(t, _)| t.to_string()).collect();
+                    sqlx::query(&format!(
+                        "SELECT id FROM tasks WHERE id IN ({}) FOR UPDATE",
+                        ids.join(",")
+                    ))
+                    .fetch_all(&mut *tx)
+                    .await?;
+                }
+                let again: Vec<(i64, i64)> = sqlx::query_as(&*crate::db::sql(&read("")))
+                    .bind(id)
+                    .fetch_all(&mut *tx)
+                    .await?;
+                if again == rows {
+                    break;
+                }
+                rows = again;
+            }
+        }
+        let mut projects: Vec<i64> = rows.iter().map(|(_, pid)| *pid).collect();
+        projects.sort_unstable();
+        projects.dedup();
+        // The destination too, checked again here so a revocation can't slip in before the move.
+        projects.extend(b.project_id);
+        for pid in projects {
+            let ok: Option<(i64,)> = sqlx::query_as(&*crate::db::sql(
+                "SELECT 1 FROM project_members WHERE project_id = ? AND user_id = ?",
+            ))
+            .bind(pid)
+            .bind(user.id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if ok.is_none() {
+                return Err(ApiError::forbidden());
+            }
+            if Some(pid) != b.project_id {
+                source_projects.push(pid);
+            }
+        }
+        subtree = rows.into_iter().map(|(tid, _)| tid).collect();
+    }
 
     let now = now_iso();
     let mut new_name = task.name.clone();
@@ -1012,7 +1159,7 @@ pub async fn update(
     }
 
     sqlx::query(&*crate::db::sql(
-        "UPDATE tasks SET updated_at = ?, name = ?, description = ?, due_date = ?, due_time = ?, deadline = ?, repeat_rule = ?, repeat_anchor = ?, priority = ?, completed_at = ?, project_id = ? WHERE id = ?",
+        "UPDATE tasks SET updated_at = ?, name = ?, description = ?, due_date = ?, due_time = ?, deadline = ?, repeat_rule = ?, repeat_anchor = ?, priority = ?, completed_at = ?, project_id = ?, parent_id = ? WHERE id = ?",
     ))
     .bind(&now)
     .bind(new_name)
@@ -1025,6 +1172,9 @@ pub async fn update(
     .bind(new_priority)
     .bind(new_completed_at)
     .bind(new_project_id)
+    // A subtask moved to another project becomes a task of its own there: it can't stay
+    // attached to a parent in a different project.
+    .bind(if moved_from.is_some() { None } else { task.parent_id })
     .bind(id)
     .execute(&mut *tx)
     .await?;
@@ -1047,13 +1197,16 @@ pub async fn update(
             .await?;
     }
 
-    // Subtasks follow their parent to a new project.
-    if moved_from.is_some() {
-        sqlx::query(&*crate::db::sql("UPDATE tasks SET project_id = (SELECT project_id FROM tasks WHERE id = ?) WHERE parent_id = ?"))
-            .bind(id)
-            .bind(id)
-            .execute(&mut *tx)
-            .await?;
+    // Subtasks, at any depth, follow their parent to a new project.
+    if !subtree.is_empty() {
+        let ids: Vec<String> = subtree.iter().map(i64::to_string).collect();
+        sqlx::query(&*crate::db::sql(&format!(
+            "UPDATE tasks SET project_id = ? WHERE id IN ({})",
+            ids.join(",")
+        )))
+        .bind(new_project_id)
+        .execute(&mut *tx)
+        .await?;
     }
 
     let sql = format!("SELECT {TASK_COLS} FROM tasks t WHERE t.id = ?");
@@ -1073,6 +1226,10 @@ pub async fn update(
         // refetch on both sides is simpler than diffing them.
         let mut recipients = project_recipients(&st.db.pool, old_pid).await;
         recipients.extend(project_recipients(&st.db.pool, task.project_id).await);
+        // Older data can have subtasks in other projects; their members see them leave too.
+        for pid in &source_projects {
+            recipients.extend(project_recipients(&st.db.pool, *pid).await);
+        }
         recipients.sort_unstable();
         recipients.dedup();
         st.hub.publish(recipients, "tasks.refresh", json!({}));
@@ -1102,18 +1259,17 @@ pub async fn update(
     for sid in &completed_subtasks {
         crate::gcal::spawn_task_sync(&st, *sid);
     }
-    if moved_from.is_some() {
-        let subs: Vec<(i64,)> =
-            sqlx::query_as(&*crate::db::sql("SELECT id FROM tasks WHERE parent_id = ?"))
-                .bind(id)
-                .fetch_all(&st.db.pool)
-                .await?;
-        for (sid,) in subs {
-            crate::gcal::spawn_task_sync(&st, sid);
-        }
+    for sid in &subtree {
+        crate::gcal::spawn_task_sync(&st, *sid);
     }
     Ok(Json(task))
 }
+
+/// Every subtask below a task (bind the task id), as `d(id)`.
+const DESCENDANTS: &str = "WITH RECURSIVE d(id) AS ( \
+    SELECT id FROM tasks WHERE parent_id = ? \
+    UNION \
+    SELECT t.id FROM tasks t JOIN d ON t.parent_id = d.id)";
 
 pub async fn remove(
     State(st): State<AppState>,

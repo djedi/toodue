@@ -26,6 +26,27 @@ pub async fn require_member(db: &AnyPool, user_id: i64, project_id: i64) -> ApiR
     row.map(|_| ()).ok_or_else(ApiError::forbidden)
 }
 
+/// Deletes attachment files in the background, skipping any a surviving row still references
+/// (a task can move out of something being deleted while the delete runs).
+pub fn spawn_unlink_unreferenced(pool: AnyPool, dir: std::path::PathBuf, names: Vec<String>) {
+    tokio::spawn(async move {
+        for name in names {
+            let still_used: Result<Option<(i64,)>, _> = sqlx::query_as(&*crate::db::sql(
+                "SELECT 1 FROM attachments WHERE stored_name = ?",
+            ))
+            .bind(&name)
+            .fetch_optional(&pool)
+            .await;
+            if !matches!(still_used, Ok(None)) {
+                continue;
+            }
+            if let Err(e) = tokio::fs::remove_file(dir.join(&name)).await {
+                tracing::warn!("remove attachment file {name}: {e}");
+            }
+        }
+    });
+}
+
 pub async fn require_valid_parent(db: &AnyPool, user_id: i64, parent_id: i64) -> ApiResult<()> {
     require_member(db, user_id, parent_id).await?;
     let row: Option<(i64,)> = sqlx::query_as(&*crate::db::sql(
@@ -351,13 +372,16 @@ pub async fn remove(
             .execute(&mut *tx)
             .await?;
     }
+    // The subtree that goes with it: only projects the owner also owns. Anyone else's project
+    // nested inside is detached to the top level instead of deleted (their work, not ours).
     let cte = "WITH RECURSIVE sub(id) AS ( \
         SELECT id FROM projects WHERE id = ? \
         UNION \
-        SELECT p.id FROM projects p JOIN sub ON p.parent_id = sub.id)";
+        SELECT p.id FROM projects p JOIN sub ON p.parent_id = sub.id WHERE p.owner_id = ?)";
     let mut deleted_projects: Vec<(i64,)> =
         sqlx::query_as(&*crate::db::sql(&format!("{cte} SELECT id FROM sub ORDER BY id")))
             .bind(id)
+            .bind(user.id)
             .fetch_all(&mut *tx)
             .await?;
     if deleted_projects.is_empty() {
@@ -378,6 +402,7 @@ pub async fn remove(
             let again: Vec<(i64,)> =
                 sqlx::query_as(&*crate::db::sql(&format!("{cte} SELECT id FROM sub ORDER BY id")))
                     .bind(id)
+                    .bind(user.id)
                     .fetch_all(&mut *tx)
                     .await?;
             if again.is_empty() {
@@ -393,13 +418,43 @@ pub async fn remove(
         "{cte} SELECT m.project_id, m.user_id FROM project_members m JOIN sub ON sub.id = m.project_id"
     )))
     .bind(id)
+    .bind(user.id)
     .fetch_all(&mut *tx)
     .await?;
     let files: Vec<(String,)> = sqlx::query_as(&*crate::db::sql(&format!(
         "{cte} SELECT a.stored_name FROM attachments a JOIN tasks t ON t.id = a.task_id JOIN sub ON sub.id = t.project_id"
     )))
     .bind(id)
+    .bind(user.id)
     .fetch_all(&mut *tx)
+    .await?;
+    let doomed: Vec<String> = deleted_projects.iter().map(|(p,)| p.to_string()).collect();
+    let doomed = doomed.join(",");
+    let detached: Vec<(i64,)> = sqlx::query_as(&format!(
+        "SELECT id FROM projects WHERE parent_id IN ({doomed}) AND id NOT IN ({doomed})"
+    ))
+    .fetch_all(&mut *tx)
+    .await?;
+    if !detached.is_empty() {
+        sqlx::query(&format!(
+            "UPDATE projects SET parent_id = NULL WHERE parent_id IN ({doomed}) AND id NOT IN ({doomed})"
+        ))
+        .execute(&mut *tx)
+        .await?;
+    }
+    // Older data can hold a subtask outside the deleted projects under a task inside them; it
+    // must not go down with its parent through the task cascade.
+    let orphan_projects: Vec<(i64,)> = sqlx::query_as(&format!(
+        "SELECT DISTINCT project_id FROM tasks WHERE project_id NOT IN ({doomed}) \
+         AND parent_id IN (SELECT id FROM tasks WHERE project_id IN ({doomed}))"
+    ))
+    .fetch_all(&mut *tx)
+    .await?;
+    sqlx::query(&format!(
+        "UPDATE tasks SET parent_id = NULL WHERE project_id NOT IN ({doomed}) \
+         AND parent_id IN (SELECT id FROM tasks WHERE project_id IN ({doomed}))"
+    ))
+    .execute(&mut *tx)
     .await?;
     sqlx::query(&*crate::db::sql("DELETE FROM projects WHERE id = ?"))
         .bind(id)
@@ -425,34 +480,19 @@ pub async fn remove(
     if !files.is_empty() {
         let dir = st.data_dir.join("attachments");
         let names: Vec<String> = files.into_iter().map(|r| r.0).collect();
-        let pool = st.db.pool.clone();
-        tokio::spawn(async move {
-            for name in names {
-                // A task moved out of the project while it was being deleted keeps its
-                // attachment row; leave any file that is still referenced.
-                let still_used: Result<Option<(i64,)>, _> = sqlx::query_as(&*crate::db::sql(
-                    "SELECT 1 FROM attachments WHERE stored_name = ?",
-                ))
-                .bind(&name)
-                .fetch_optional(&pool)
-                .await;
-                if !matches!(still_used, Ok(None)) {
-                    continue;
-                }
-                if let Err(e) = tokio::fs::remove_file(dir.join(&name)).await {
-                    tracing::warn!("remove attachment file {name}: {e}");
-                }
-            }
-        });
+        spawn_unlink_unreferenced(st.db.pool.clone(), dir, names);
     }
     let mut recipients_by_project: HashMap<i64, Vec<i64>> = HashMap::new();
     for (pid, uid) in member_rows {
         recipients_by_project.entry(pid).or_default().push(uid);
     }
-    if deleted_projects.len() > 32 {
+    if deleted_projects.len() + detached.len() > 32 {
         // A burst of per-project events could overrun the event buffer: ask everyone affected
         // to reload once instead.
         let mut everyone: Vec<i64> = recipients_by_project.into_values().flatten().collect();
+        for (pid,) in &detached {
+            everyone.extend(project_recipients(&st.db.pool, *pid).await);
+        }
         everyone.sort_unstable();
         everyone.dedup();
         st.hub.publish(everyone.clone(), "projects.refresh", json!({}));
@@ -464,6 +504,22 @@ pub async fn remove(
                     .publish(recipients, "project.remove", json!({ "id": pid }));
             }
         }
+        for (pid,) in &detached {
+            let recipients = project_recipients(&st.db.pool, *pid).await;
+            if let Ok(v) = project_json(&st.db.pool, *pid).await {
+                st.hub.publish(recipients, "project.upsert", v);
+            }
+        }
+    }
+    // Their members still show those subtasks under the deleted parent: reload them.
+    let mut orphan_members = Vec::new();
+    for (pid,) in &orphan_projects {
+        orphan_members.extend(project_recipients(&st.db.pool, *pid).await);
+    }
+    if !orphan_members.is_empty() {
+        orphan_members.sort_unstable();
+        orphan_members.dedup();
+        st.hub.publish(orphan_members, "tasks.refresh", json!({}));
     }
     crate::gcal::spawn_orphan_cleanup(&st);
     Ok(Json(json!({ "ok": true, "deleted": deleted_ids })))

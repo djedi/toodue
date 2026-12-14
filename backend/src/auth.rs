@@ -573,10 +573,39 @@ pub async fn delete_account(
     verify_password(b.password, hash, "incorrect password").await?;
 
     crate::gcal::teardown_for_user(&st, user.id).await;
-    let files = delete_user_data(&st.db.pool, user.id).await?;
-    let dir = st.data_dir.join("attachments");
-    for name in files {
-        let _ = tokio::fs::remove_file(dir.join(name)).await;
+    let DeletedAccount { files, detached_projects: detached, orphan_task_projects } =
+        delete_user_data(&st.db.pool, st.db.kind, user.id).await?;
+    crate::routes::projects::spawn_unlink_unreferenced(
+        st.db.pool.clone(),
+        st.data_dir.join("attachments"),
+        files,
+    );
+    let mut orphan_members = Vec::new();
+    for pid in &orphan_task_projects {
+        orphan_members.extend(crate::events::project_recipients(&st.db.pool, *pid).await);
+    }
+    if !orphan_members.is_empty() {
+        orphan_members.sort_unstable();
+        orphan_members.dedup();
+        st.hub.publish(orphan_members, "tasks.refresh", serde_json::json!({}));
+    }
+    if detached.len() > 32 {
+        // Too many for individual events (the buffer could overflow): one refresh instead.
+        let mut everyone = Vec::new();
+        for pid in &detached {
+            everyone.extend(crate::events::project_recipients(&st.db.pool, *pid).await);
+        }
+        everyone.sort_unstable();
+        everyone.dedup();
+        st.hub.publish(everyone.clone(), "projects.refresh", serde_json::json!({}));
+        st.hub.publish(everyone, "tasks.refresh", serde_json::json!({}));
+    } else {
+        for pid in detached {
+            let recipients = crate::events::project_recipients(&st.db.pool, pid).await;
+            if let Ok(v) = crate::routes::projects::project_json(&st.db.pool, pid).await {
+                st.hub.publish(recipients, "project.upsert", v);
+            }
+        }
     }
     crate::gcal::spawn_orphan_cleanup(&st);
     tracing::info!("deleted account {}", user.id);
@@ -584,14 +613,43 @@ pub async fn delete_account(
     Ok(AppendHeaders([(header::SET_COOKIE, cookie)]))
 }
 
+pub(crate) struct DeletedAccount {
+    /// Attachment files to unlink (if nothing references them any more).
+    pub files: Vec<String>,
+    /// Other people's projects that were nested in the user's and moved to the top level.
+    pub detached_projects: Vec<i64>,
+    /// Projects holding subtasks whose parent task was deleted (they were detached).
+    pub orphan_task_projects: Vec<i64>,
+}
+
 /// Removes a user and everything they own in one transaction. Tasks they
 /// created in other people's projects stay with those projects, reassigned to
-/// the project owner. Returns attachment file names to unlink afterwards.
+/// the project owner. Returns what to clean up and announce afterwards.
 pub(crate) async fn delete_user_data(
     pool: &sqlx::AnyPool,
+    kind: crate::db::DbKind,
     user_id: i64,
-) -> Result<Vec<String>, sqlx::Error> {
+) -> Result<DeletedAccount, sqlx::Error> {
     let mut tx = pool.begin().await?;
+    // Lock the user's projects first (SQLite: take the writer slot) so nobody can nest a
+    // project under one of them between the detach below and the delete.
+    if kind == crate::db::DbKind::Postgres {
+        // The user row first: creating a project for this owner takes a key-share lock on it,
+        // so no new project can appear (and be nested under) while we work.
+        sqlx::query("SELECT id FROM users WHERE id = $1 FOR UPDATE")
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("SELECT id FROM projects WHERE owner_id = $1 FOR UPDATE")
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await?;
+    } else {
+        sqlx::query("UPDATE users SET name = name WHERE id = ?")
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await?;
+    }
     let files: Vec<(String,)> = sqlx::query_as(&*crate::db::sql(
         "SELECT a.stored_name FROM attachments a JOIN tasks t ON t.id = a.task_id \
          JOIN projects p ON p.id = t.project_id \
@@ -609,6 +667,44 @@ pub(crate) async fn delete_user_data(
     .bind(user_id)
     .execute(&mut *tx)
     .await?;
+    // Other people's projects nested under this user's projects move to the top level rather
+    // than going down with them.
+    let detached: Vec<(i64,)> = sqlx::query_as(&*crate::db::sql(
+        "SELECT id FROM projects WHERE owner_id <> ? \
+         AND parent_id IN (SELECT id FROM projects WHERE owner_id = ?)",
+    ))
+    .bind(user_id)
+    .bind(user_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    sqlx::query(&*crate::db::sql(
+        "UPDATE projects SET parent_id = NULL WHERE owner_id <> ? \
+         AND parent_id IN (SELECT id FROM projects WHERE owner_id = ?)",
+    ))
+    .bind(user_id)
+    .bind(user_id)
+    .execute(&mut *tx)
+    .await?;
+    // Subtasks in surviving projects whose parent task is in one of the user's projects (older
+    // data) are detached so the task cascade doesn't take them.
+    let orphan_projects: Vec<(i64,)> = sqlx::query_as(&*crate::db::sql(
+        "SELECT DISTINCT project_id FROM tasks \
+         WHERE project_id NOT IN (SELECT id FROM projects WHERE owner_id = ?) \
+         AND parent_id IN (SELECT t.id FROM tasks t JOIN projects p ON p.id = t.project_id WHERE p.owner_id = ?)",
+    ))
+    .bind(user_id)
+    .bind(user_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    sqlx::query(&*crate::db::sql(
+        "UPDATE tasks SET parent_id = NULL \
+         WHERE project_id NOT IN (SELECT id FROM projects WHERE owner_id = ?) \
+         AND parent_id IN (SELECT t.id FROM tasks t JOIN projects p ON p.id = t.project_id WHERE p.owner_id = ?)",
+    ))
+    .bind(user_id)
+    .bind(user_id)
+    .execute(&mut *tx)
+    .await?;
     sqlx::query(&*crate::db::sql("DELETE FROM projects WHERE owner_id = ?"))
         .bind(user_id)
         .execute(&mut *tx)
@@ -618,7 +714,11 @@ pub(crate) async fn delete_user_data(
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
-    Ok(files.into_iter().map(|r| r.0).collect())
+    Ok(DeletedAccount {
+        files: files.into_iter().map(|r| r.0).collect(),
+        detached_projects: detached.into_iter().map(|r| r.0).collect(),
+        orphan_task_projects: orphan_projects.into_iter().map(|r| r.0).collect(),
+    })
 }
 
 #[cfg(test)]
@@ -708,9 +808,11 @@ mod tests {
             "INSERT INTO users (id, email, name, password_hash, ics_token) VALUES \
                (1, 'gone@x.com', 'Gone', 'h', 't1'), (2, 'stay@x.com', 'Stay', 'h', 't2');
              INSERT INTO projects (id, name, owner_id) VALUES (10, 'Mine', 1), (20, 'Theirs', 2);
-             INSERT INTO project_members (project_id, user_id) VALUES (10, 1), (20, 2), (20, 1);
+             INSERT INTO projects (id, name, owner_id, parent_id) VALUES (30, 'Theirs inside mine', 2, 10);
+             INSERT INTO project_members (project_id, user_id) VALUES (10, 1), (20, 2), (20, 1), (30, 2), (10, 2);
              INSERT INTO tasks (id, project_id, creator_id, name) VALUES \
                (100, 10, 1, 'mine'), (200, 20, 1, 'mine in theirs'), (201, 20, 2, 'theirs');
+             INSERT INTO tasks (id, project_id, creator_id, name, parent_id) VALUES (202, 20, 2, 'legacy subtask', 100);
              INSERT INTO attachments (task_id, user_id, filename, stored_name, mime, size) VALUES \
                (100, 1, 'a', 'own-file', 'text/plain', 1), (201, 2, 'b', 'their-file', 'text/plain', 1);
              INSERT INTO sessions (token, user_id, expires_at) VALUES ('s', 1, 'x');",
@@ -719,8 +821,10 @@ mod tests {
         .await
         .unwrap();
 
-        let files = super::delete_user_data(&pool, 1).await.unwrap();
-        assert_eq!(files, ["own-file"]);
+        let deleted = super::delete_user_data(&pool, crate::db::DbKind::Sqlite, 1).await.unwrap();
+        assert_eq!(deleted.files, ["own-file"]);
+        assert_eq!(deleted.detached_projects, [30]);
+        assert_eq!(deleted.orphan_task_projects, [20]);
 
         let count = |q: &'static str| {
             let pool = pool.clone();
@@ -747,6 +851,9 @@ mod tests {
             0
         );
         assert_eq!(count("SELECT COUNT(*) FROM attachments").await, 1);
+        assert_eq!(count("SELECT COUNT(*) FROM tasks WHERE id = 202 AND parent_id IS NULL").await, 1);
+        // Their project that was nested in the deleted user's project survives, at the top.
+        assert_eq!(count("SELECT COUNT(*) FROM projects WHERE id = 30 AND parent_id IS NULL").await, 1);
         let _ = std::fs::remove_file(path);
     }
 

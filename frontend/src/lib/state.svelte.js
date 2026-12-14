@@ -404,13 +404,18 @@ function handleEvent({ type, data: d }) {
 // each removed project on its own, and losing access to a parent leaves its children reachable.
 function dropProjectLocally(id, { cascade = false } = {}) {
   const dropped = new Set([id]);
+  const owner = data.projects.find((p) => p.id === id)?.owner_id;
   let grew = cascade;
   while (grew) {
     grew = false;
     for (const p of data.projects) {
       if (!dropped.has(p.id) && p.parent_id != null && dropped.has(p.parent_id)) {
-        dropped.add(p.id);
-        grew = true;
+        // Like the server: someone else's project nested inside moves to the top level.
+        if (p.owner_id !== owner) p.parent_id = null;
+        else {
+          dropped.add(p.id);
+          grew = true;
+        }
       }
     }
   }
@@ -424,7 +429,18 @@ function dropProjectLocally(id, { cascade = false } = {}) {
     }
   }
   unselect(data.tasks.filter((t) => dropped.has(t.project_id)).map((t) => t.id));
+  const goneTasks = new Set(data.tasks.filter((t) => dropped.has(t.project_id)).map((t) => t.id));
   data.tasks = data.tasks.filter((t) => !dropped.has(t.project_id));
+  // After a real delete, a subtask elsewhere whose parent went with the project becomes a task
+  // of its own, as on the server. (Losing access to a project changes nothing on the server.)
+  if (cascade) {
+    for (const t of data.tasks) if (goneTasks.has(t.parent_id)) t.parent_id = null;
+    // Pending edits project from their base: detach there too, or the next projection would
+    // bring the deleted parent back.
+    for (const e of taskEdits.values()) {
+      if (goneTasks.has(e.base.parent_id)) e.base = { ...e.base, parent_id: null };
+    }
+  }
   if (ui.view === 'project' && dropped.has(ui.projectId)) navigate('projects');
 }
 
@@ -572,12 +588,35 @@ function projectTask(id) {
   if (deletedTaskIds.has(id)) return;
   if (t.completed_at) data.tasks = data.tasks.filter((x) => x.id !== id);
   else upsert(data.tasks, t);
-  // Subtasks live in their parent's project; follow a (pending or confirmed) move locally so they
-  // don't vanish from both project lists. Re-projection after a failure moves them back.
-  for (const child of data.tasks) {
-    if (child.parent_id !== id || child.project_id === t.project_id) continue;
-    if (taskEdits.has(child.id)) projectTask(child.id); // its own projection picks up the parent's project
-    else child.project_id = t.project_id;
+  // Subtasks, at every level, live in their parent's project; follow a (pending or confirmed)
+  // move locally so they don't vanish from both project lists. Re-projection after a failure
+  // moves them back. Only a move does this: an ordinary edit leaves the subtree alone.
+  const moved = data.tasks.some((c) => c.parent_id === id && c.project_id !== t.project_id);
+  if (moved) followParent(id, t.project_id);
+}
+
+function followParent(parentId, projectId) {
+  const children = new Map();
+  for (const t of data.tasks) {
+    if (t.parent_id == null) continue;
+    if (!children.has(t.parent_id)) children.set(t.parent_id, []);
+    children.get(t.parent_id).push(t);
+  }
+  if (!children.has(parentId)) return; // nothing below it: the common case for any edit
+  const seen = new Set();
+  const stack = [parentId];
+  while (stack.length) {
+    for (const child of children.get(stack.pop()) ?? []) {
+      if (seen.has(child.id)) continue;
+      seen.add(child.id);
+      if (child.project_id !== projectId && taskEdits.has(child.id)) {
+        projectTask(child.id); // its own projection picks up the parent's project
+        continue;
+      }
+      child.project_id = projectId;
+      // Keep walking even through a child already in place: its own children may not be.
+      stack.push(child.id);
+    }
   }
 }
 
