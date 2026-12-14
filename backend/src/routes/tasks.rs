@@ -764,10 +764,35 @@ pub async fn create(
         // move of the parent either finishes first (and we follow it) or waits for us.
         Some(p) => {
             if st.db.kind == crate::db::DbKind::Postgres {
-                sqlx::query_as::<_, (i64,)>("SELECT project_id FROM tasks WHERE id = $1 FOR SHARE")
+                // Same lock order as project deletion (project, then task) so the two can't
+                // deadlock: lock the parent's project, then the parent, and retry if the parent
+                // moved in between.
+                let mut found = None;
+                for _ in 0..5 {
+                    let Some((pid,)) = sqlx::query_as::<_, (i64,)>(
+                        "SELECT project_id FROM tasks WHERE id = $1",
+                    )
                     .bind(p.id)
                     .fetch_optional(&mut *tx)
                     .await?
+                    else {
+                        break;
+                    };
+                    sqlx::query("SELECT id FROM projects WHERE id = $1 FOR KEY SHARE")
+                        .bind(pid)
+                        .execute(&mut *tx)
+                        .await?;
+                    let now: Option<(i64,)> =
+                        sqlx::query_as("SELECT project_id FROM tasks WHERE id = $1 FOR SHARE")
+                            .bind(p.id)
+                            .fetch_optional(&mut *tx)
+                            .await?;
+                    if now == Some((pid,)) {
+                        found = now;
+                        break;
+                    }
+                }
+                found
             } else {
                 sqlx::query("UPDATE tasks SET updated_at = updated_at WHERE id = ?")
                     .bind(p.id)
@@ -781,9 +806,20 @@ pub async fn create(
             .ok_or_else(ApiError::not_found)?
             .0
         }
-        None => b
-            .project_id
-            .ok_or_else(|| ApiError::bad_request("project_id is required"))?,
+        None => {
+            let pid = b
+                .project_id
+                .ok_or_else(|| ApiError::bad_request("project_id is required"))?;
+            if st.db.kind == crate::db::DbKind::Sqlite {
+                // Take SQLite's writer slot before reading, so a concurrent write can't make
+                // this transaction's later insert fail to upgrade.
+                sqlx::query("UPDATE projects SET name = name WHERE id = ?")
+                    .bind(pid)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            pid
+        }
     };
     let member: Option<(i64,)> = sqlx::query_as(&*crate::db::sql(
         "SELECT 1 FROM project_members WHERE project_id = ? AND user_id = ?",
