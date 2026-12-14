@@ -415,6 +415,96 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn deleting_a_shared_project_keeps_other_owners_nested_projects() {
+        let st = state().await;
+        sqlx::raw_sql(
+            "INSERT INTO users (id, email, name, password_hash, ics_token) VALUES (2, 'b@example.test', 'B', 'x', 'b');
+             INSERT INTO projects (id, name, owner_id) VALUES (10, 'Shared', 1);
+             INSERT INTO projects (id, name, owner_id, parent_id) VALUES (11, 'Mine inside', 1, 10), (20, 'Theirs inside', 2, 10);
+             INSERT INTO projects (id, name, owner_id, parent_id) VALUES (21, 'Theirs deeper', 2, 20);
+             INSERT INTO project_members (project_id, user_id) VALUES (10, 1), (10, 2), (11, 1), (20, 2), (21, 2);
+             INSERT INTO tasks (id, project_id, creator_id, name) VALUES (1, 20, 2, 'their work'), (2, 11, 1, 'mine');",
+        )
+        .execute(&st.db.pool)
+        .await
+        .unwrap();
+        let app = router(st.clone());
+        let req = Request::builder()
+            .method("DELETE")
+            .uri("/api/projects/10")
+            .header("cookie", "toodue_session=sess")
+            .body(Body::empty())
+            .unwrap();
+        let res = app.oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(res.into_body(), 4096).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["deleted"], serde_json::json!([10, 11]));
+
+        let rows: Vec<(i64, Option<i64>)> =
+            sqlx::query_as("SELECT id, parent_id FROM projects WHERE owner_id = 2 ORDER BY id")
+                .fetch_all(&st.db.pool)
+                .await
+                .unwrap();
+        assert_eq!(rows, vec![(20, None), (21, Some(20))]);
+        let tasks: Vec<(i64,)> = sqlx::query_as("SELECT id FROM tasks ORDER BY id")
+            .fetch_all(&st.db.pool)
+            .await
+            .unwrap();
+        assert_eq!(tasks, vec![(1,)]);
+    }
+
+    #[tokio::test]
+    async fn moving_tasks_keeps_subtask_trees_in_one_project() {
+        let st = state().await;
+        sqlx::raw_sql(
+            "INSERT INTO projects (id, name, owner_id) VALUES (10, 'A', 1), (11, 'B', 1);
+             INSERT INTO project_members (project_id, user_id) VALUES (10, 1), (11, 1);
+             INSERT INTO tasks (id, project_id, creator_id, name) VALUES (1, 10, 1, 'parent');
+             INSERT INTO tasks (id, project_id, creator_id, name, parent_id) VALUES
+               (2, 10, 1, 'child', 1), (3, 10, 1, 'grandchild', 2), (4, 10, 1, 'other child', 1);",
+        )
+        .execute(&st.db.pool)
+        .await
+        .unwrap();
+        let app = router(st.clone());
+        let patch = |id: i64, body: &'static str| {
+            let app = app.clone();
+            async move {
+                let req = Request::builder()
+                    .method("PATCH")
+                    .uri(format!("/api/tasks/{id}"))
+                    .header("cookie", "toodue_session=sess")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap();
+                app.oneshot(req).await.unwrap().status()
+            }
+        };
+        let rows = || async {
+            sqlx::query_as::<_, (i64, i64, Option<i64>)>(
+                "SELECT id, project_id, parent_id FROM tasks ORDER BY id",
+            )
+            .fetch_all(&st.db.pool)
+            .await
+            .unwrap()
+        };
+
+        // Moving the parent takes every level of subtask along.
+        assert_eq!(patch(1, r#"{"project_id":11}"#).await, StatusCode::OK);
+        assert_eq!(
+            rows().await,
+            vec![(1, 11, None), (2, 11, Some(1)), (3, 11, Some(2)), (4, 11, Some(1))]
+        );
+        // Moving a subtask alone detaches it (with its own subtasks) from its parent.
+        assert_eq!(patch(2, r#"{"project_id":10}"#).await, StatusCode::OK);
+        assert_eq!(
+            rows().await,
+            vec![(1, 11, None), (2, 10, None), (3, 10, Some(2)), (4, 11, Some(1))]
+        );
+    }
+
+    #[tokio::test]
     async fn api_keys_are_refused_on_account_routes_but_work_on_resources() {
         let app = router(state().await);
         let key = ("authorization", "Bearer tdue_testkey");

@@ -351,13 +351,16 @@ pub async fn remove(
             .execute(&mut *tx)
             .await?;
     }
+    // The subtree that goes with it: only projects the owner also owns. Anyone else's project
+    // nested inside is detached to the top level instead of deleted (their work, not ours).
     let cte = "WITH RECURSIVE sub(id) AS ( \
         SELECT id FROM projects WHERE id = ? \
         UNION \
-        SELECT p.id FROM projects p JOIN sub ON p.parent_id = sub.id)";
+        SELECT p.id FROM projects p JOIN sub ON p.parent_id = sub.id WHERE p.owner_id = ?)";
     let mut deleted_projects: Vec<(i64,)> =
         sqlx::query_as(&*crate::db::sql(&format!("{cte} SELECT id FROM sub ORDER BY id")))
             .bind(id)
+            .bind(user.id)
             .fetch_all(&mut *tx)
             .await?;
     if deleted_projects.is_empty() {
@@ -378,6 +381,7 @@ pub async fn remove(
             let again: Vec<(i64,)> =
                 sqlx::query_as(&*crate::db::sql(&format!("{cte} SELECT id FROM sub ORDER BY id")))
                     .bind(id)
+                    .bind(user.id)
                     .fetch_all(&mut *tx)
                     .await?;
             if again.is_empty() {
@@ -393,14 +397,30 @@ pub async fn remove(
         "{cte} SELECT m.project_id, m.user_id FROM project_members m JOIN sub ON sub.id = m.project_id"
     )))
     .bind(id)
+    .bind(user.id)
     .fetch_all(&mut *tx)
     .await?;
     let files: Vec<(String,)> = sqlx::query_as(&*crate::db::sql(&format!(
         "{cte} SELECT a.stored_name FROM attachments a JOIN tasks t ON t.id = a.task_id JOIN sub ON sub.id = t.project_id"
     )))
     .bind(id)
+    .bind(user.id)
     .fetch_all(&mut *tx)
     .await?;
+    let doomed: Vec<String> = deleted_projects.iter().map(|(p,)| p.to_string()).collect();
+    let doomed = doomed.join(",");
+    let detached: Vec<(i64,)> = sqlx::query_as(&format!(
+        "SELECT id FROM projects WHERE parent_id IN ({doomed}) AND id NOT IN ({doomed})"
+    ))
+    .fetch_all(&mut *tx)
+    .await?;
+    if !detached.is_empty() {
+        sqlx::query(&format!(
+            "UPDATE projects SET parent_id = NULL WHERE parent_id IN ({doomed}) AND id NOT IN ({doomed})"
+        ))
+        .execute(&mut *tx)
+        .await?;
+    }
     sqlx::query(&*crate::db::sql("DELETE FROM projects WHERE id = ?"))
         .bind(id)
         .execute(&mut *tx)
@@ -421,6 +441,12 @@ pub async fn remove(
     let deleted_projects = gone;
     let deleted_ids: Vec<i64> = deleted_projects.iter().map(|(p,)| *p).collect();
     tx.commit().await?;
+    for (pid,) in &detached {
+        let recipients = project_recipients(&st.db.pool, *pid).await;
+        if let Ok(v) = project_json(&st.db.pool, *pid).await {
+            st.hub.publish(recipients, "project.upsert", v);
+        }
+    }
 
     if !files.is_empty() {
         let dir = st.data_dir.join("attachments");

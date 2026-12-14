@@ -1012,7 +1012,7 @@ pub async fn update(
     }
 
     sqlx::query(&*crate::db::sql(
-        "UPDATE tasks SET updated_at = ?, name = ?, description = ?, due_date = ?, due_time = ?, deadline = ?, repeat_rule = ?, repeat_anchor = ?, priority = ?, completed_at = ?, project_id = ? WHERE id = ?",
+        "UPDATE tasks SET updated_at = ?, name = ?, description = ?, due_date = ?, due_time = ?, deadline = ?, repeat_rule = ?, repeat_anchor = ?, priority = ?, completed_at = ?, project_id = ?, parent_id = ? WHERE id = ?",
     ))
     .bind(&now)
     .bind(new_name)
@@ -1025,6 +1025,9 @@ pub async fn update(
     .bind(new_priority)
     .bind(new_completed_at)
     .bind(new_project_id)
+    // A subtask moved to another project becomes a task of its own there: it can't stay
+    // attached to a parent in a different project.
+    .bind(if moved_from.is_some() { None } else { task.parent_id })
     .bind(id)
     .execute(&mut *tx)
     .await?;
@@ -1047,13 +1050,15 @@ pub async fn update(
             .await?;
     }
 
-    // Subtasks follow their parent to a new project.
+    // Subtasks, at any depth, follow their parent to a new project.
     if moved_from.is_some() {
-        sqlx::query(&*crate::db::sql("UPDATE tasks SET project_id = (SELECT project_id FROM tasks WHERE id = ?) WHERE parent_id = ?"))
-            .bind(id)
-            .bind(id)
-            .execute(&mut *tx)
-            .await?;
+        sqlx::query(&*crate::db::sql(&format!(
+            "{DESCENDANTS} UPDATE tasks SET project_id = ? WHERE id IN (SELECT id FROM d)"
+        )))
+        .bind(id)
+        .bind(new_project_id)
+        .execute(&mut *tx)
+        .await?;
     }
 
     let sql = format!("SELECT {TASK_COLS} FROM tasks t WHERE t.id = ?");
@@ -1104,7 +1109,7 @@ pub async fn update(
     }
     if moved_from.is_some() {
         let subs: Vec<(i64,)> =
-            sqlx::query_as(&*crate::db::sql("SELECT id FROM tasks WHERE parent_id = ?"))
+            sqlx::query_as(&*crate::db::sql(&format!("{DESCENDANTS} SELECT id FROM d")))
                 .bind(id)
                 .fetch_all(&st.db.pool)
                 .await?;
@@ -1114,6 +1119,12 @@ pub async fn update(
     }
     Ok(Json(task))
 }
+
+/// Every subtask below a task (bind the task id), as `d(id)`.
+const DESCENDANTS: &str = "WITH RECURSIVE d(id) AS ( \
+    SELECT id FROM tasks WHERE parent_id = ? \
+    UNION \
+    SELECT t.id FROM tasks t JOIN d ON t.parent_id = d.id)";
 
 pub async fn remove(
     State(st): State<AppState>,

@@ -404,13 +404,18 @@ function handleEvent({ type, data: d }) {
 // each removed project on its own, and losing access to a parent leaves its children reachable.
 function dropProjectLocally(id, { cascade = false } = {}) {
   const dropped = new Set([id]);
+  const owner = data.projects.find((p) => p.id === id)?.owner_id;
   let grew = cascade;
   while (grew) {
     grew = false;
     for (const p of data.projects) {
       if (!dropped.has(p.id) && p.parent_id != null && dropped.has(p.parent_id)) {
-        dropped.add(p.id);
-        grew = true;
+        // Like the server: someone else's project nested inside moves to the top level.
+        if (p.owner_id !== owner) p.parent_id = null;
+        else {
+          dropped.add(p.id);
+          grew = true;
+        }
       }
     }
   }

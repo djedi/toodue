@@ -609,6 +609,16 @@ pub(crate) async fn delete_user_data(
     .bind(user_id)
     .execute(&mut *tx)
     .await?;
+    // Other people's projects nested under this user's projects move to the top level rather
+    // than going down with them.
+    sqlx::query(&*crate::db::sql(
+        "UPDATE projects SET parent_id = NULL WHERE owner_id <> ? \
+         AND parent_id IN (SELECT id FROM projects WHERE owner_id = ?)",
+    ))
+    .bind(user_id)
+    .bind(user_id)
+    .execute(&mut *tx)
+    .await?;
     sqlx::query(&*crate::db::sql("DELETE FROM projects WHERE owner_id = ?"))
         .bind(user_id)
         .execute(&mut *tx)
@@ -708,7 +718,8 @@ mod tests {
             "INSERT INTO users (id, email, name, password_hash, ics_token) VALUES \
                (1, 'gone@x.com', 'Gone', 'h', 't1'), (2, 'stay@x.com', 'Stay', 'h', 't2');
              INSERT INTO projects (id, name, owner_id) VALUES (10, 'Mine', 1), (20, 'Theirs', 2);
-             INSERT INTO project_members (project_id, user_id) VALUES (10, 1), (20, 2), (20, 1);
+             INSERT INTO projects (id, name, owner_id, parent_id) VALUES (30, 'Theirs inside mine', 2, 10);
+             INSERT INTO project_members (project_id, user_id) VALUES (10, 1), (20, 2), (20, 1), (30, 2), (10, 2);
              INSERT INTO tasks (id, project_id, creator_id, name) VALUES \
                (100, 10, 1, 'mine'), (200, 20, 1, 'mine in theirs'), (201, 20, 2, 'theirs');
              INSERT INTO attachments (task_id, user_id, filename, stored_name, mime, size) VALUES \
@@ -747,6 +758,8 @@ mod tests {
             0
         );
         assert_eq!(count("SELECT COUNT(*) FROM attachments").await, 1);
+        // Their project that was nested in the deleted user's project survives, at the top.
+        assert_eq!(count("SELECT COUNT(*) FROM projects WHERE id = 30 AND parent_id IS NULL").await, 1);
         let _ = std::fs::remove_file(path);
     }
 
