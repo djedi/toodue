@@ -325,6 +325,10 @@ async fn hash_password(password: String) -> ApiResult<String> {
     .map_err(|_| ApiError::internal("could not hash password"))?
 }
 
+pub async fn warm_up_dummy_hash() -> ApiResult<()> {
+    dummy_password_hash().await.map(|_| ())
+}
+
 /// A real Argon2 hash of a random password, computed once, for checking unknown emails against.
 async fn dummy_password_hash() -> ApiResult<String> {
     static DUMMY: tokio::sync::OnceCell<String> = tokio::sync::OnceCell::const_new();
@@ -489,7 +493,7 @@ pub async fn login(
 ) -> ApiResult<SessionResponse> {
     let email = b.email.trim().to_lowercase();
     ratelimit::check(&ratelimit::LOGIN_PER_IP, &ip)?;
-    ratelimit::check(&ratelimit::LOGIN_PER_EMAIL, &email)?;
+    ratelimit::check(&ratelimit::LOGIN_PER_EMAIL, &ratelimit::email_key(&email))?;
     let row: Option<(i64, String)> = sqlx::query_as(&*crate::db::sql(
         "SELECT id, password_hash FROM users WHERE email = ?",
     ))

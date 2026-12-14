@@ -87,6 +87,28 @@ async fn main() {
         });
     }
 
+    // Compute the dummy hash for unknown-email logins now, so the first one isn't slower.
+    tokio::spawn(async {
+        let _ = auth::warm_up_dummy_hash().await;
+    });
+
+    let app = router(state);
+
+    let port: u16 = std::env::var("PORT")
+        .ok()
+        .and_then(|p| p.parse().ok())
+        .unwrap_or(8080);
+    let addr = SocketAddr::from(([0, 0, 0, 0], port));
+    tracing::info!("TooDue listening on http://{addr}");
+    let listener = tokio::net::TcpListener::bind(addr).await.expect("bind");
+    // Peer addresses feed rate limiting when no reverse proxy sets X-Forwarded-For.
+    axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
+        .await
+        .expect("server");
+}
+
+/// Every route the server answers, with shared layers.
+fn router(state: AppState) -> Router {
     let api = Router::new()
         .route("/auth/register", post(auth::register))
         .route("/auth/login", post(auth::login))
@@ -239,7 +261,7 @@ async fn main() {
                 ]),
         );
 
-    let app = Router::new()
+    Router::new()
         .nest("/api", api)
         .merge(mcp_routes)
         .route("/oauth/authorize", get(oauth::authorize))
@@ -248,17 +270,82 @@ async fn main() {
             let route = request.extensions().get::<axum::extract::MatchedPath>();
             tracing::debug_span!("request", method = %request.method(), route = route.map_or("unmatched", |r| r.as_str()))
         }))
-        .with_state(state);
+        .with_state(state)
+}
 
-    let port: u16 = std::env::var("PORT")
-        .ok()
-        .and_then(|p| p.parse().ok())
-        .unwrap_or(8080);
-    let addr = SocketAddr::from(([0, 0, 0, 0], port));
-    tracing::info!("TooDue listening on http://{addr}");
-    let listener = tokio::net::TcpListener::bind(addr).await.expect("bind");
-    // Peer addresses feed rate limiting when no reverse proxy sets X-Forwarded-For.
-    axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt;
+
+    async fn state() -> AppState {
+        sqlx::any::install_default_drivers();
+        let pool = sqlx::any::AnyPoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::raw_sql(include_str!("schema.sql")).execute(&pool).await.unwrap();
+        sqlx::raw_sql(
+            "INSERT INTO users (id, email, name, password_hash, ics_token) VALUES (1, 'a@example.test', 'A', 'x', 'a');
+             INSERT INTO sessions (token, user_id, expires_at) VALUES ('sess', 1, '2999-01-01T00:00:00.000Z');",
+        )
+        .execute(&pool)
         .await
-        .expect("server");
+        .unwrap();
+        sqlx::query("INSERT INTO api_keys (user_id, name, prefix, token_hash) VALUES (1, 'script', 'tdue_t', ?)")
+            .bind(auth::hash_token("tdue_testkey"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        AppState {
+            db: db::Database { pool, kind: db::DbKind::Sqlite },
+            hub: events::Hub::new(),
+            data_dir: std::env::temp_dir(),
+            http: reqwest::Client::new(),
+            oauth_states: Default::default(),
+            link_tokens: Default::default(),
+            sowahabit_secret: None,
+        }
+    }
+
+    async fn status(app: &Router, method: &str, path: &str, auth: (&str, &str)) -> StatusCode {
+        let req = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(auth.0, auth.1)
+            .header("content-type", "application/json")
+            .body(Body::from(if method == "GET" { "" } else { r#"{"path":"/google/connect","name":"k"}"# }))
+            .unwrap();
+        app.clone().oneshot(req).await.unwrap().status()
+    }
+
+    #[tokio::test]
+    async fn api_keys_are_refused_on_account_routes_but_work_on_resources() {
+        let app = router(state().await);
+        let key = ("authorization", "Bearer tdue_testkey");
+        for (method, path) in [
+            ("GET", "/api/api-keys"),
+            ("POST", "/api/api-keys"),
+            ("POST", "/api/auth/link-token"),
+            ("GET", "/api/me/calendar"),
+            ("POST", "/api/me/calendar"),
+            ("GET", "/api/oauth/connections"),
+            ("GET", "/api/google/status"),
+            ("POST", "/api/google/disconnect"),
+        ] {
+            assert_eq!(status(&app, method, path, key).await, StatusCode::UNAUTHORIZED, "{method} {path}");
+        }
+        assert_eq!(status(&app, "GET", "/api/tasks", key).await, StatusCode::OK);
+        assert_eq!(status(&app, "GET", "/api/me", key).await, StatusCode::OK);
+
+        // A signed-in person still reaches them, from the web (cookie) or a native app (bearer).
+        let cookie = ("cookie", "toodue_session=sess");
+        let native = ("authorization", "Bearer sess");
+        assert_eq!(status(&app, "GET", "/api/api-keys", cookie).await, StatusCode::OK);
+        assert_eq!(status(&app, "GET", "/api/api-keys", native).await, StatusCode::OK);
+        assert_eq!(status(&app, "POST", "/api/auth/link-token", native).await, StatusCode::OK);
+    }
 }

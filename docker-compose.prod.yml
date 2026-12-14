@@ -13,6 +13,8 @@ services:
       DATABASE_URL: ${DATABASE_URL:-postgres://toodue:${POSTGRES_PASSWORD}@toodue-db:5432/toodue}
       RUST_LOG: ${RUST_LOG:-toodue=info,tower_http=info}
       PUBLIC_URL: ${PUBLIC_URL:-}
+      # Caddy sets X-Forwarded-For; rate limits key on the real client address.
+      TRUST_PROXY_HEADERS: ${TRUST_PROXY_HEADERS:-1}
       SOWAHABIT_OAUTH_CLIENT_SECRET: ${SOWAHABIT_OAUTH_CLIENT_SECRET:-}
       GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
       GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
