@@ -38,6 +38,7 @@ export const ui = $state({
   selectionGen: 0, // bumped whenever selection starts/ends so stale bulk operations don't touch it
   quickAdd: null, // null or { project_id?, due_date?, parent_id? }
   showSettings: false,
+  showShortcuts: false, // keyboard shortcuts help dialog
   toast: null,
   theme: 'system',
   colorScheme: 'sky'

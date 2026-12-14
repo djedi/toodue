@@ -11,6 +11,7 @@
     Hash,
     Users,
     Settings,
+    Keyboard,
     ChevronRight
   } from '@lucide/svelte';
 
@@ -85,12 +86,15 @@
   <div class="px-3">
     <button
       onclick={openQuickAdd}
+      title="Add task (Q)"
+      aria-keyshortcuts="Q"
       class="mb-3 flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-sm font-semibold text-brand-600 transition hover:bg-brand-50 dark:hover:bg-brand-950/40"
     >
       <span class="flex h-6 w-6 items-center justify-center rounded-full bg-brand-600 text-white">
         <Plus size={16} />
       </span>
-      Add task
+      <span class="flex-1 text-left">Add task</span>
+      <kbd class="kbd" aria-hidden="true">Q</kbd>
     </button>
 
     <nav class="space-y-0.5">
@@ -171,7 +175,17 @@
     </div>
     <span class="min-w-0 flex-1 truncate text-sm font-medium">{data.user.name}</span>
     <button
+      aria-label="Keyboard shortcuts"
+      title="Keyboard shortcuts (?)"
+      aria-keyshortcuts="Shift+?"
+      onclick={() => (ui.showShortcuts = true)}
+      class="rounded p-1.5 text-zinc-400 hover:bg-zinc-200/60 hover:text-zinc-600 dark:hover:bg-zinc-800"
+    >
+      <Keyboard size={17} />
+    </button>
+    <button
       aria-label="Settings"
+      title="Settings (,)"
       onclick={() => (ui.showSettings = true)}
       class="rounded p-1.5 text-zinc-400 hover:bg-zinc-200/60 hover:text-zinc-600 dark:hover:bg-zinc-800"
     >
