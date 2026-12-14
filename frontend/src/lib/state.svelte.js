@@ -433,7 +433,14 @@ function dropProjectLocally(id, { cascade = false } = {}) {
   data.tasks = data.tasks.filter((t) => !dropped.has(t.project_id));
   // After a real delete, a subtask elsewhere whose parent went with the project becomes a task
   // of its own, as on the server. (Losing access to a project changes nothing on the server.)
-  if (cascade) for (const t of data.tasks) if (goneTasks.has(t.parent_id)) t.parent_id = null;
+  if (cascade) {
+    for (const t of data.tasks) if (goneTasks.has(t.parent_id)) t.parent_id = null;
+    // Pending edits project from their base: detach there too, or the next projection would
+    // bring the deleted parent back.
+    for (const e of taskEdits.values()) {
+      if (goneTasks.has(e.base.parent_id)) e.base = { ...e.base, parent_id: null };
+    }
+  }
   if (ui.view === 'project' && dropped.has(ui.projectId)) navigate('projects');
 }
 
@@ -583,8 +590,9 @@ function projectTask(id) {
   else upsert(data.tasks, t);
   // Subtasks, at every level, live in their parent's project; follow a (pending or confirmed)
   // move locally so they don't vanish from both project lists. Re-projection after a failure
-  // moves them back.
-  followParent(id, t.project_id);
+  // moves them back. Only a move does this: an ordinary edit leaves the subtree alone.
+  const moved = data.tasks.some((c) => c.parent_id === id && c.project_id !== t.project_id);
+  if (moved) followParent(id, t.project_id);
 }
 
 function followParent(parentId, projectId) {

@@ -711,7 +711,7 @@ components:
         project_id:
           type: integer
           format: int64
-          description: Move the task to another project. Its subtasks, at every level, move with it. A subtask moved on its own becomes a top-level task in the new project.
+          description: Move the task to another project. Its subtasks, at every level, move with it. A subtask moved on its own becomes a top-level task in the new project. Can't be combined with completed=true in the same request.
     User:
       type: object
       required:

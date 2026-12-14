@@ -973,6 +973,13 @@ pub async fn update(
         .project_id
         .filter(|new_pid| *new_pid != task.project_id)
         .map(|_| task.project_id);
+    if moved_from.is_some() && b.completed == Some(true) {
+        // Completing a repeating task creates its next occurrence in its project; mixing that
+        // with a move in one request would split the new occurrence from its subtasks.
+        return Err(ApiError::bad_request(
+            "move a task and complete it in separate requests",
+        ));
+    }
 
     // A move takes the whole subtree along. Lock it (Postgres) so concurrent moves and edits
     // of its subtasks wait, and require access to every project it touches: older data can
