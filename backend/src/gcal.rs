@@ -959,7 +959,11 @@ pub async fn renew_channels(st: &AppState) {
 /// Google sends RFC 3339 timestamps. Keep the wall-clock date and time in the event's own offset:
 /// events live in the user's own timezone. Anything that doesn't parse whole is rejected.
 fn parse_event_datetime(dt: &str) -> Option<(String, String)> {
-    let local = DateTime::parse_from_rfc3339(dt).ok()?.naive_local();
+    // Events created with a separate `timeZone` may carry a bare local timestamp instead.
+    let local = match DateTime::parse_from_rfc3339(dt) {
+        Ok(t) => t.naive_local(),
+        Err(_) => NaiveDateTime::parse_from_str(dt, "%Y-%m-%dT%H:%M:%S%.f").ok()?,
+    };
     Some((local.format("%Y-%m-%d").to_string(), local.format("%H:%M").to_string()))
 }
 
@@ -974,6 +978,10 @@ mod event_datetime_tests {
             Some(("2026-12-14".into(), "09:30".into()))
         );
         assert_eq!(parse_event_datetime("2026-12-14X09:30garbage"), None);
+        assert_eq!(
+            parse_event_datetime("2026-12-14T09:30:00"),
+            Some(("2026-12-14".into(), "09:30".into()))
+        );
         assert_eq!(parse_event_datetime("2026-12-14T09:30"), None);
     }
 }

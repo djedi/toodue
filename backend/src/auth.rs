@@ -279,11 +279,13 @@ fn session_cookie(token: &str, max_age: i64, secure: bool) -> String {
 static ARGON2_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 
 async fn hash_password(password: String) -> ApiResult<String> {
-    let _slot = ARGON2_SLOTS
+    let slot = ARGON2_SLOTS
         .acquire()
         .await
         .map_err(|_| ApiError::internal("could not hash password"))?;
     tokio::task::spawn_blocking(move || {
+        // Held until the hash finishes, even if the request is cancelled meanwhile.
+        let _slot = slot;
         let salt = SaltString::generate(&mut OsRng);
         Argon2::default()
             .hash_password(password.as_bytes(), &salt)
@@ -295,11 +297,12 @@ async fn hash_password(password: String) -> ApiResult<String> {
 }
 
 async fn verify_password(password: String, hash: String, invalid_msg: &'static str) -> ApiResult<()> {
-    let _slot = ARGON2_SLOTS
+    let slot = ARGON2_SLOTS
         .acquire()
         .await
         .map_err(|_| ApiError::internal("internal error"))?;
     tokio::task::spawn_blocking(move || {
+        let _slot = slot;
         let parsed =
             PasswordHash::new(&hash).map_err(|_| ApiError::internal("corrupt password hash"))?;
         Argon2::default()

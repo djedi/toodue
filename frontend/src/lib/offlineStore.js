@@ -63,6 +63,24 @@ function pendingCreate(queue, type, id) {
   return queue.find((op) => op.type === type && op.tempId === id && !op.inFlight);
 }
 
+const isTempId = (id) => typeof id === 'number' && id < 0;
+
+// The pending create an edit can be folded into, or null when the edit must queue on its own:
+// edits already queued after the create must keep their order, and the create can't point at a
+// temporary project or task that is only created later in the queue.
+function mergeTarget(queue, type, id, body) {
+  const create = pendingCreate(queue, type, id);
+  if (!create) return null;
+  const index = queue.indexOf(create);
+  if (queue.slice(index + 1).some((op) => op.id === id)) return null;
+  for (const ref of [body?.project_id, body?.parent_id]) {
+    if (!isTempId(ref)) continue;
+    const refIndex = queue.findIndex((op) => op.tempId === ref && op.type.endsWith('.create'));
+    if (refIndex > index) return null;
+  }
+  return create;
+}
+
 export function hasQueuedOperations(storage) {
   return loadQueue(storage).length > 0;
 }
@@ -130,7 +148,7 @@ export function queueTaskCreate(task, storage) {
 
 export function queueTaskPatch(id, body, storage) {
   const queue = loadQueue(storage);
-  const create = pendingCreate(queue, 'task.create', id);
+  const create = mergeTarget(queue, 'task.create', id, body);
   if (create) {
     if (body.completed === true) {
       saveQueue(dropTaskOps(queue, new Set([id])), storage);
@@ -169,7 +187,7 @@ export function queueProjectCreate(project, storage) {
 
 export function queueProjectPatch(id, body, storage) {
   const queue = loadQueue(storage);
-  const create = pendingCreate(queue, 'project.create', id);
+  const create = mergeTarget(queue, 'project.create', id, body);
   if (create) create.body = { ...create.body, ...body };
   else push(queue, { type: 'project.patch', id, body });
   saveQueue(queue, storage);
@@ -222,11 +240,34 @@ function dropUnsyncedProject(queue, id) {
   const tasks = new Set(
     queue.filter((op) => op.type === 'task.create' && projects.has(op.body?.project_id)).map((op) => op.tempId)
   );
-  return dropTaskOps(queue, tasks).filter((op) => {
-    if (op.type === 'project.create') return op.inFlight || !projects.has(op.tempId);
-    if (op.type === 'project.patch' || op.type === 'project.delete') return !projects.has(op.id);
-    return true;
-  });
+  return dropTaskOps(queue, tasks)
+    .filter((op) => {
+      if (op.type === 'project.create') return op.inFlight || !projects.has(op.tempId);
+      if (op.type === 'project.patch' || op.type === 'project.delete') return !projects.has(op.id);
+      return true;
+    })
+    .reduce(
+      (out, op) => {
+        // A synced task or project moved into the discarded project went away with it locally,
+        // so delete it on the server instead of moving it to an id that will never exist.
+        // Its later edits would hit a deleted row and stall replay, so they go too.
+        const kind = op.type.split('.')[0];
+        const gone = out.deleted[kind];
+        if ((op.type === 'task.patch' || op.type === 'task.delete') && gone.has(op.id)) return out;
+        if ((op.type === 'project.patch' || op.type === 'project.delete') && gone.has(op.id)) return out;
+        if (op.type === 'task.patch' && projects.has(op.body?.project_id)) {
+          gone.add(op.id);
+          out.ops.push({ type: 'task.delete', id: op.id, seq: op.seq });
+        } else if (op.type === 'project.patch' && projects.has(op.body?.parent_id)) {
+          gone.add(op.id);
+          out.ops.push({ type: 'project.delete', id: op.id, seq: op.seq });
+        } else {
+          out.ops.push(op);
+        }
+        return out;
+      },
+      { ops: [], deleted: { task: new Set(), project: new Set() } }
+    ).ops;
 }
 
 export function createOfflineProject(fields, { userId, now = new Date().toISOString(), tempId } = {}) {
@@ -330,6 +371,17 @@ async function replayOperation(op, client, idMap) {
 }
 
 export async function replayQueuedOperations(client, storage) {
+  // The queue is shared by every open tab: only one may replay it at a time.
+  const locks = storage ? null : globalThis.navigator?.locks;
+  if (locks) {
+    return locks.request('toodue-offline-replay', { ifAvailable: true }, (lock) =>
+      lock ? replayLocked(client, storage) : { replayed: 0 }
+    );
+  }
+  return replayLocked(client, storage);
+}
+
+async function replayLocked(client, storage) {
   // Older queues have no sequence ids; give every op one so it can be acknowledged by identity.
   const initial = loadQueue(storage);
   if (!initial.length) return { replayed: 0 };

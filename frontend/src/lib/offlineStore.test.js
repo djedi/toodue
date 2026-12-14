@@ -11,6 +11,7 @@ import {
   queueTaskPatch,
   queueTaskDelete,
   queueProjectDelete,
+  queueProjectPatch,
   replayQueuedOperations
 } from './offlineStore.js';
 
@@ -233,4 +234,55 @@ test('replay drops a time or repeat left on a dateless create by an older versio
     storage
   );
   assert.deepEqual(sent, [{ project_id: 1, name: 'Old' }]);
+});
+
+test('a failed create keeps later edits in order on retry', async () => {
+  const storage = createMemoryStorage();
+  queueTaskCreate(createOfflineTask({ project_id: 1, name: 'A' }, { userId: 7, tempId: -30 }), storage);
+  await assert.rejects(
+    replayQueuedOperations(
+      {
+        request: async () => {
+          queueTaskPatch(-30, { name: 'B' }, storage); // edit during the failing POST
+          throw new Error('offline');
+        }
+      },
+      storage
+    ),
+    /offline/
+  );
+  queueTaskPatch(-30, { name: 'C' }, storage); // must not fold into the create ahead of "B"
+  const sent = [];
+  await replayQueuedOperations(
+    { request: async (method, path, body) => (sent.push([method, path, body]), { id: 7 }) },
+    storage
+  );
+  assert.deepEqual(sent.at(-1), ['PATCH', '/tasks/7', { name: 'C' }]);
+});
+
+test('moving an unsynced project under a later unsynced project queues the move after both', async () => {
+  const storage = createMemoryStorage();
+  queueProjectCreate(createOfflineProject({ name: 'A' }, { userId: 7, tempId: -40 }), storage);
+  queueProjectCreate(createOfflineProject({ name: 'B' }, { userId: 7, tempId: -41 }), storage);
+  queueProjectPatch(-40, { parent_id: -41 }, storage);
+  const sent = [];
+  let next = 100;
+  await replayQueuedOperations(
+    { request: async (method, path, body) => (sent.push([method, path, body]), { id: next++ }) },
+    storage
+  );
+  assert.deepEqual(sent, [
+    ['POST', '/projects', { name: 'A', color: 'slate' }],
+    ['POST', '/projects', { name: 'B', color: 'slate' }],
+    ['PATCH', '/projects/100', { parent_id: 101 }]
+  ]);
+});
+
+test('deleting an unsynced project deletes synced tasks moved into it, without later edits', () => {
+  const storage = createMemoryStorage();
+  queueProjectCreate(createOfflineProject({ name: 'Temp' }, { userId: 7, tempId: -50 }), storage);
+  queueTaskPatch(12, { project_id: -50 }, storage);
+  queueTaskPatch(12, { name: 'Renamed' }, storage);
+  queueProjectDelete(-50, storage);
+  assert.deepEqual(queued(storage), [{ type: 'task.delete', id: 12 }]);
 });

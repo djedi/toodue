@@ -375,6 +375,21 @@ pub async fn remove(
         .bind(id)
         .execute(&mut *tx)
         .await?;
+    // A child moved out of the subtree meanwhile survives the cascade: only announce the
+    // projects that are really gone.
+    let mut deleted_projects = deleted_projects;
+    let mut gone = Vec::with_capacity(deleted_projects.len());
+    for (pid,) in deleted_projects.drain(..) {
+        let still_there: Option<(i64,)> =
+            sqlx::query_as(&*crate::db::sql("SELECT id FROM projects WHERE id = ?"))
+                .bind(pid)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if still_there.is_none() {
+            gone.push((pid,));
+        }
+    }
+    let deleted_projects = gone;
     tx.commit().await?;
 
     if !files.is_empty() {
