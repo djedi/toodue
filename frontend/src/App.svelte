@@ -1,5 +1,5 @@
 <script>
-  import { data, ui, boot } from './lib/state.svelte.js';
+  import { data, ui, boot, navigate } from './lib/state.svelte.js';
   import Auth from './lib/components/Auth.svelte';
   import Sidebar from './lib/components/Sidebar.svelte';
   import BottomNav from './lib/components/BottomNav.svelte';
@@ -8,6 +8,7 @@
   import TaskModal from './lib/components/TaskModal.svelte';
   import SelectionBar from './lib/components/SelectionBar.svelte';
   import Settings from './lib/components/Settings.svelte';
+  import ShortcutsHelp from './lib/components/ShortcutsHelp.svelte';
   import TodayView from './lib/views/Today.svelte';
   import UpcomingView from './lib/views/Upcoming.svelte';
   import InboxView from './lib/views/Inbox.svelte';
@@ -20,6 +21,7 @@
   import { getPullRefreshState } from './lib/pullRefresh.js';
   import { getQuickAddDefaults } from './lib/quickAdd.js';
   import { todayStr } from './lib/dates.js';
+  import { resolveShortcut, isTypingTarget } from './lib/shortcuts.js';
 
   boot();
 
@@ -103,7 +105,34 @@
   function openQuickAdd() {
     ui.quickAdd = getQuickAddDefaults({ view: ui.view, projectId: ui.projectId, today: todayStr() });
   }
+
+  // "G" waits briefly for the view letter that follows it.
+  let pendingG = false;
+  let pendingGTimer;
+
+  function onShortcutKeydown(e) {
+    if (!data.user || !data.ready || onConnectPage || e.defaultPrevented) return;
+    const modalOpen =
+      Boolean(ui.quickAdd || ui.openTaskId || ui.showSettings || ui.showShortcuts) ||
+      Boolean(document.querySelector('.fixed.inset-0.bg-black\\/40'));
+    const action = resolveShortcut(e, { typing: isTypingTarget(e.target), modalOpen, pendingG });
+    clearTimeout(pendingGTimer);
+    pendingG = false;
+    if (!action) return;
+    e.preventDefault();
+    if (action.type === 'pendingG') {
+      pendingG = true;
+      pendingGTimer = setTimeout(() => (pendingG = false), 1500);
+    } else if (action.type === 'quickAdd') {
+      if (ui.selecting) return;
+      openQuickAdd();
+    } else if (action.type === 'navigate') navigate(action.view);
+    else if (action.type === 'settings') ui.showSettings = true;
+    else if (action.type === 'help') ui.showShortcuts = true;
+  }
 </script>
+
+<svelte:window onkeydown={onShortcutKeydown} />
 
 {#if data.user === undefined}
   <div class="flex h-dvh items-center justify-center">
@@ -196,6 +225,9 @@
   {/if}
   {#if ui.showSettings}
     <Settings />
+  {/if}
+  {#if ui.showShortcuts}
+    <ShortcutsHelp />
   {/if}
 {/if}
 

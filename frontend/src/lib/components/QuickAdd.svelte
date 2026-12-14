@@ -181,6 +181,7 @@
       id="quick-add-description"
       aria-label="Description"
       bind:value={description}
+      onkeydown={(e) => e.key === 'Enter' && (e.metaKey || e.ctrlKey) && submit(e)}
       placeholder="Description"
       rows="2"
       class="mt-1 w-full resize-none bg-transparent text-sm outline-none placeholder:text-zinc-400"
