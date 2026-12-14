@@ -9,6 +9,7 @@ import {
   loadSnapshot,
   queueProjectCreate,
   queueProjectDelete,
+  queueProjectReorder,
   queueProjectPatch,
   queueTaskCreate,
   queueTaskDelete,
@@ -947,7 +948,7 @@ export async function reorderProjects(items) {
     await api.post('/projects/reorder', { items });
   } catch (e) {
     if (mutationOffline(e)) {
-      for (const item of items) queueProjectPatch(item.id, item);
+      queueProjectReorder(items);
       offlineToast();
       return;
     }

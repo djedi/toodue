@@ -210,6 +210,17 @@ export function queueProjectPatch(id, body, storage) {
   saveQueue(queue, storage);
 }
 
+// Drag-and-drop reordering made offline: replayed as one reorder request, since PATCH can't
+// change a project's sort order.
+export function queueProjectReorder(items, storage) {
+  const queue = loadQueue(storage);
+  push(queue, {
+    type: 'project.reorder',
+    items: items.map(({ id, parent_id, sort_order }) => ({ id, parent_id: parent_id ?? null, sort_order }))
+  });
+  saveQueue(queue, storage);
+}
+
 export function queueProjectDelete(id, storage) {
   const queue = loadQueue(storage);
   if (pendingCreate(queue, 'project.create', id) && !hasOutsideReferences(queue, unsyncedSubtree(queue, id))) {
@@ -283,6 +294,9 @@ function hasOutsideReferences(queue, projects) {
     if (op.type === 'project.patch' && op.body?.parent_id !== undefined) {
       return projects.has(op.body.parent_id) !== projects.has(op.id);
     }
+    if (op.type === 'project.reorder') {
+      return op.items.some((item) => projects.has(item.parent_id) !== projects.has(item.id));
+    }
     return false;
   });
 }
@@ -290,11 +304,16 @@ function hasOutsideReferences(queue, projects) {
 function dropUnsyncedProject(queue, id) {
   const projects = unsyncedSubtree(queue, id);
   const tasks = unsyncedTasksIn(queue, projects);
-  return dropTaskOps(queue, tasks).filter((op) => {
-    if (op.type === 'project.create') return op.inFlight || !projects.has(op.tempId);
-    if (op.type === 'project.patch' || op.type === 'project.delete') return !projects.has(op.id);
-    return true;
-  });
+  return dropTaskOps(queue, tasks)
+    .filter((op) => {
+      if (op.type === 'project.create') return op.inFlight || !projects.has(op.tempId);
+      if (op.type === 'project.patch' || op.type === 'project.delete') return !projects.has(op.id);
+      return true;
+    })
+    .map((op) =>
+      op.type === 'project.reorder' ? { ...op, items: op.items.filter((item) => !projects.has(item.id)) } : op
+    )
+    .filter((op) => op.type !== 'project.reorder' || op.items.length);
 }
 
 export function createOfflineProject(fields, { userId, now = new Date().toISOString(), tempId } = {}) {
@@ -354,6 +373,11 @@ function remapQueuedOp(op, idMap) {
       };
     case 'project.delete':
       return { ...op, id: mapId(op.id) };
+    case 'project.reorder':
+      return {
+        ...op,
+        items: op.items.map((item) => ({ ...item, id: mapId(item.id), parent_id: mapId(item.parent_id) }))
+      };
     default:
       return op;
   }
@@ -391,6 +415,9 @@ async function replayOperation(op, client, idMap) {
       return;
     case 'project.delete':
       await client.request('DELETE', `/projects/${mapped.id}`);
+      return;
+    case 'project.reorder':
+      await client.request('POST', '/projects/reorder', { items: mapped.items });
       return;
     default:
       throw new Error(`Unknown offline operation: ${mapped.type}`);

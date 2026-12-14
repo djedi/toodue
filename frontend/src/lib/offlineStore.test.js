@@ -12,6 +12,7 @@ import {
   queueTaskDelete,
   queueProjectDelete,
   queueProjectPatch,
+  queueProjectReorder,
   replayQueuedOperations,
   clearOfflineState
 } from './offlineStore.js';
@@ -409,4 +410,26 @@ test('completing an unsynced parent keeps its subtasks and completes it after cr
   queueTaskCreate(createOfflineTask({ project_id: 1, parent_id: -1, name: 'Sub' }, { userId: 7, tempId: -2 }), storage);
   queueTaskPatch(-1, { completed: true, completed_on: '2026-12-14' }, storage);
   assert.deepEqual(queued(storage).map((op) => op.type), ['task.create', 'task.create', 'task.patch']);
+});
+
+test('an offline reorder replays as one reorder request with resolved ids', async () => {
+  const storage = createMemoryStorage();
+  queueProjectCreate(createOfflineProject({ name: 'New' }, { userId: 7, tempId: -3 }), storage);
+  queueProjectReorder(
+    [
+      { id: 5, parent_id: null, sort_order: 0, name: 'ignored' },
+      { id: -3, parent_id: 5, sort_order: 1 }
+    ],
+    storage
+  );
+  const sent = [];
+  await replayQueuedOperations(
+    { request: async (m, path, body) => (sent.push([m, path, body]), m === 'POST' && path === '/projects' ? { id: 9 } : {}) },
+    storage
+  );
+  assert.deepEqual(sent.at(-1), [
+    'POST',
+    '/projects/reorder',
+    { items: [{ id: 5, parent_id: null, sort_order: 0 }, { id: 9, parent_id: 5, sort_order: 1 }] }
+  ]);
 });
