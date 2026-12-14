@@ -27,12 +27,16 @@ TABLES: list[tuple[str, list[str]]] = [
     ("attachments", ["id", "task_id", "user_id", "filename", "stored_name", "mime", "size", "created_at"]),
     ("google_accounts", ["user_id", "access_token", "refresh_token", "token_expires_at", "calendar_id", "time_zone", "channel_id", "resource_id", "channel_expires_at", "sync_token", "created_at"]),
     ("gcal_events", ["user_id", "task_id", "event_id"]),
-    ("oauth_clients", ["id", "name", "client_uri", "redirect_uris", "created_at"]),
+    ("oauth_clients", ["id", "name", "client_uri", "redirect_uris", "created_at", "authorized"]),
     ("oauth_grants", ["id", "user_id", "client_id", "scope", "last_used_at", "created_at"]),
     ("oauth_tokens", ["token_hash", "grant_id", "kind", "scope", "expires_at"]),
     ("oauth_sowahabit_families", ["revocation_hash", "grant_id", "expires_at"]),
     ("oauth_sowahabit_tokens", ["token_hash", "revocation_hash", "kind", "expires_at"]),
 ]
+
+# Values for columns an older source database doesn't have yet (default: NULL). Clients from
+# before approval tracking count as approved, as in the app's own upgrade.
+MISSING_COLUMN_DEFAULTS = {("oauth_clients", "authorized"): "1"}
 
 SEQUENCE_TABLES = ["users", "projects", "api_keys", "tasks", "comments", "attachments", "oauth_grants"]
 
@@ -91,7 +95,9 @@ def main() -> int:
         available = table_columns(conn, table)
         col_sql = ", ".join(q_ident(c) for c in columns)
         select_columns = [
-            q_ident(c) if c in available else f"NULL AS {q_ident(c)}" for c in columns
+            q_ident(c) if c in available
+            else f"{MISSING_COLUMN_DEFAULTS.get((table, c), 'NULL')} AS {q_ident(c)}"
+            for c in columns
         ]
         select_sql = f"SELECT {', '.join(select_columns)} FROM {q_ident(table)}"
         for row in conn.execute(select_sql):

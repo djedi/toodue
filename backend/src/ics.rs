@@ -5,7 +5,7 @@ use axum::Json;
 use chrono::{Duration, NaiveDate, NaiveTime, Utc};
 use serde_json::json;
 
-use crate::auth::{random_token, AuthUser};
+use crate::auth::{random_token, SessionUser};
 use crate::error::{ApiError, ApiResult};
 use crate::AppState;
 
@@ -123,7 +123,7 @@ pub async fn feed(State(st): State<AppState>, Path(token): Path<String>) -> ApiR
 
 pub async fn my_url(
     State(st): State<AppState>,
-    AuthUser(user): AuthUser,
+    SessionUser(user): SessionUser,
 ) -> ApiResult<Json<serde_json::Value>> {
     let (token,): (String,) =
         sqlx::query_as(&*crate::db::sql("SELECT ics_token FROM users WHERE id = ?"))
@@ -135,7 +135,7 @@ pub async fn my_url(
 
 pub async fn rotate(
     State(st): State<AppState>,
-    AuthUser(user): AuthUser,
+    SessionUser(user): SessionUser,
 ) -> ApiResult<Json<serde_json::Value>> {
     let token = random_token();
     sqlx::query(&*crate::db::sql(

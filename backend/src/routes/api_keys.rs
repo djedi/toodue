@@ -2,7 +2,7 @@ use axum::extract::{Path, State};
 use axum::Json;
 use serde::{Deserialize, Serialize};
 
-use crate::auth::{hash_token, random_token, AuthUser};
+use crate::auth::{hash_token, random_token, SessionUser};
 use crate::error::{ApiError, ApiResult};
 use crate::AppState;
 
@@ -28,7 +28,7 @@ pub struct CreateApiKey {
 
 pub async fn list(
     State(st): State<AppState>,
-    AuthUser(user): AuthUser,
+    SessionUser(user): SessionUser,
 ) -> ApiResult<Json<Vec<ApiKeyInfo>>> {
     let keys = sqlx::query_as::<_, ApiKeyInfo>(&*crate::db::sql(
         "SELECT id, name, prefix, last_used_at, created_at FROM api_keys WHERE user_id = ? ORDER BY created_at DESC",
@@ -41,7 +41,7 @@ pub async fn list(
 
 pub async fn create(
     State(st): State<AppState>,
-    AuthUser(user): AuthUser,
+    SessionUser(user): SessionUser,
     Json(b): Json<CreateApiKey>,
 ) -> ApiResult<Json<CreatedApiKey>> {
     let name = b.name.trim();
@@ -72,7 +72,7 @@ pub async fn create(
 
 pub async fn remove(
     State(st): State<AppState>,
-    AuthUser(user): AuthUser,
+    SessionUser(user): SessionUser,
     Path(id): Path<i64>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let result = sqlx::query(&*crate::db::sql(

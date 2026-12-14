@@ -129,7 +129,9 @@ CREATE TABLE IF NOT EXISTS oauth_clients (
   name          TEXT NOT NULL,
   client_uri    TEXT,
   redirect_uris TEXT NOT NULL,
-  created_at    TEXT NOT NULL DEFAULT (to_char(clock_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'))
+  created_at    TEXT NOT NULL DEFAULT (to_char(clock_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')),
+  -- 1 once anyone has approved it: kept by cleanup even after its grants are removed.
+  authorized    INTEGER NOT NULL DEFAULT 0
 );
 
 -- No public redirects: pre-integration servers must not authorize this row.
@@ -178,6 +180,8 @@ CREATE TABLE IF NOT EXISTS oauth_tokens (
 
 CREATE INDEX IF NOT EXISTS idx_oauth_grants_user ON oauth_grants(user_id);
 CREATE INDEX IF NOT EXISTS idx_oauth_tokens_grant ON oauth_tokens(grant_id);
+CREATE INDEX IF NOT EXISTS idx_oauth_grants_client ON oauth_grants(client_id);
+CREATE INDEX IF NOT EXISTS idx_oauth_requests_client ON oauth_requests(client_id);
 
 CREATE TABLE IF NOT EXISTS oauth_sowahabit_families (
   revocation_hash TEXT PRIMARY KEY,

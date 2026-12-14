@@ -7,6 +7,7 @@ mod ics;
 mod mcp;
 mod models;
 mod oauth;
+mod ratelimit;
 mod routes;
 
 use std::net::SocketAddr;
@@ -86,6 +87,26 @@ async fn main() {
         });
     }
 
+    // Compute the dummy hash for unknown-email logins before serving, so no login waits on it.
+    auth::warm_up_dummy_hash().await.expect("could not prepare password hashing");
+
+    let app = router(state);
+
+    let port: u16 = std::env::var("PORT")
+        .ok()
+        .and_then(|p| p.parse().ok())
+        .unwrap_or(8080);
+    let addr = SocketAddr::from(([0, 0, 0, 0], port));
+    tracing::info!("TooDue listening on http://{addr}");
+    let listener = tokio::net::TcpListener::bind(addr).await.expect("bind");
+    // Peer addresses feed rate limiting when no reverse proxy sets X-Forwarded-For.
+    axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
+        .await
+        .expect("server");
+}
+
+/// Every route the server answers, with shared layers.
+fn router(state: AppState) -> Router {
     let api = Router::new()
         .route("/auth/register", post(auth::register))
         .route("/auth/login", post(auth::login))
@@ -224,7 +245,10 @@ async fn main() {
             "/.well-known/oauth-authorization-server",
             get(oauth::authorization_server_metadata),
         )
-        .route("/oauth/register", post(oauth::register))
+        .route(
+            "/oauth/register",
+            post(oauth::register).layer(DefaultBodyLimit::max(64 * 1024)),
+        )
         .route("/oauth/token", post(oauth::token))
         .route("/oauth/revoke", post(oauth::revoke))
         .layer(
@@ -238,7 +262,7 @@ async fn main() {
                 ]),
         );
 
-    let app = Router::new()
+    Router::new()
         .nest("/api", api)
         .merge(mcp_routes)
         .route("/oauth/authorize", get(oauth::authorize))
@@ -247,14 +271,196 @@ async fn main() {
             let route = request.extensions().get::<axum::extract::MatchedPath>();
             tracing::debug_span!("request", method = %request.method(), route = route.map_or("unmatched", |r| r.as_str()))
         }))
-        .with_state(state);
+        .with_state(state)
+}
 
-    let port: u16 = std::env::var("PORT")
-        .ok()
-        .and_then(|p| p.parse().ok())
-        .unwrap_or(8080);
-    let addr = SocketAddr::from(([0, 0, 0, 0], port));
-    tracing::info!("TooDue listening on http://{addr}");
-    let listener = tokio::net::TcpListener::bind(addr).await.expect("bind");
-    axum::serve(listener, app).await.expect("server");
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt;
+
+    async fn state() -> AppState {
+        sqlx::any::install_default_drivers();
+        let pool = sqlx::any::AnyPoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::raw_sql(include_str!("schema.sql")).execute(&pool).await.unwrap();
+        sqlx::raw_sql(
+            "INSERT INTO users (id, email, name, password_hash, ics_token) VALUES (1, 'a@example.test', 'A', 'x', 'a');
+             INSERT INTO sessions (token, user_id, expires_at) VALUES ('sess', 1, '2999-01-01T00:00:00.000Z');",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO api_keys (user_id, name, prefix, token_hash) VALUES (1, 'script', 'tdue_t', ?)")
+            .bind(auth::hash_token("tdue_testkey"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        AppState {
+            db: db::Database { pool, kind: db::DbKind::Sqlite },
+            hub: events::Hub::new(),
+            data_dir: std::env::temp_dir(),
+            http: reqwest::Client::new(),
+            oauth_states: Default::default(),
+            link_tokens: Default::default(),
+            sowahabit_secret: None,
+        }
+    }
+
+    async fn status(app: &Router, method: &str, path: &str, auth: (&str, &str)) -> StatusCode {
+        let req = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(auth.0, auth.1)
+            .header("content-type", "application/json")
+            .body(Body::from(if method == "GET" { "" } else { r#"{"path":"/google/connect","name":"k"}"# }))
+            .unwrap();
+        app.clone().oneshot(req).await.unwrap().status()
+    }
+
+    #[tokio::test]
+    async fn login_is_rate_limited_per_email() {
+        let app = router(state().await);
+        let email = format!("limit-{}@example.test", auth::random_token());
+        let mut statuses = Vec::new();
+        for i in 0..11 {
+            // Casing and surrounding spaces vary, but it's the same account.
+            let variant = match i % 3 {
+                0 => email.clone(),
+                1 => email.to_uppercase(),
+                _ => format!("  {email} "),
+            };
+            let req = Request::builder()
+                .method("POST")
+                .uri("/api/auth/login")
+                .header("content-type", "application/json")
+                .body(Body::from(format!(r#"{{"email":"{variant}","password":"wrong"}}"#)))
+                .unwrap();
+            statuses.push(app.clone().oneshot(req).await.unwrap().status());
+        }
+        // Ten wrong guesses are answered normally (emails are matched case-insensitively);
+        // the eleventh is refused before any password check.
+        assert!(statuses[..10].iter().all(|s| *s == StatusCode::BAD_REQUEST), "{statuses:?}");
+        assert_eq!(statuses[10], StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[tokio::test]
+    async fn login_and_signup_are_rate_limited_per_source() {
+        let app = router(state().await);
+        // Unique peers so other tests' traffic doesn't count against these buckets.
+        let n = u8::from_str_radix(&auth::random_token()[..2], 16).unwrap();
+        let (a, b) = (format!("198.51.{n}.1:5000"), format!("198.51.{n}.2:5000"));
+        let send = |path: &'static str, peer: String, body: String| {
+            let app = app.clone();
+            async move {
+                let mut req = Request::builder()
+                    .method("POST")
+                    .uri(path)
+                    .header("content-type", "application/json")
+                    // The same address either way, so the test holds whether or not
+                    // TRUST_PROXY_HEADERS is set (trust itself is unit-tested in ratelimit).
+                    .header("x-forwarded-for", peer.split(':').next().unwrap())
+                    .body(Body::from(body))
+                    .unwrap();
+                req.extensions_mut()
+                    .insert(axum::extract::ConnectInfo::<SocketAddr>(peer.parse().unwrap()));
+                app.oneshot(req).await.unwrap().status()
+            }
+        };
+        let login = |i: usize| format!(r#"{{"email":"ip{i}-{n}@example.test","password":"wrong"}}"#);
+        for i in 0..20 {
+            assert_eq!(send("/api/auth/login", a.clone(), login(i)).await, StatusCode::BAD_REQUEST);
+        }
+        assert_eq!(send("/api/auth/login", a.clone(), login(20)).await, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(send("/api/auth/login", b.clone(), login(21)).await, StatusCode::BAD_REQUEST);
+
+        // Sign-up: ten per hour per source (rejected bodies still count).
+        let signup = r#"{"email":"bad","password":"x","name":"x"}"#.to_string();
+        for _ in 0..10 {
+            assert_ne!(send("/api/auth/register", b.clone(), signup.clone()).await, StatusCode::TOO_MANY_REQUESTS);
+        }
+        assert_eq!(send("/api/auth/register", b.clone(), signup).await, StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[tokio::test]
+    async fn oauth_client_registration_is_rate_limited_per_source() {
+        let app = router(state().await);
+        let n = u8::from_str_radix(&auth::random_token()[..2], 16).unwrap();
+        let send = |peer: String| {
+            let app = app.clone();
+            async move {
+                let mut req = Request::builder()
+                    .method("POST")
+                    .uri("/oauth/register")
+                    .header("content-type", "application/json")
+                    .header("x-forwarded-for", peer.split(':').next().unwrap().to_string())
+                    .body(Body::from(r#"{"client_name":"T","redirect_uris":["https://example.test/cb"]}"#))
+                    .unwrap();
+                req.extensions_mut()
+                    .insert(axum::extract::ConnectInfo::<SocketAddr>(peer.parse().unwrap()));
+                app.oneshot(req).await.unwrap().status()
+            }
+        };
+        let (a, b) = (format!("192.0.{n}.10:1"), format!("192.0.{n}.11:1"));
+        for _ in 0..20 {
+            assert_eq!(send(a.clone()).await, StatusCode::CREATED);
+        }
+        assert_eq!(send(a).await, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(send(b).await, StatusCode::CREATED);
+    }
+
+    #[tokio::test]
+    async fn api_keys_are_refused_on_account_routes_but_work_on_resources() {
+        let app = router(state().await);
+        let key = ("authorization", "Bearer tdue_testkey");
+        for (method, path) in [
+            ("GET", "/api/api-keys"),
+            ("POST", "/api/api-keys"),
+            ("POST", "/api/auth/link-token"),
+            ("GET", "/api/me/calendar"),
+            ("POST", "/api/me/calendar"),
+            ("GET", "/api/oauth/connections"),
+            ("GET", "/api/google/status"),
+            ("POST", "/api/google/disconnect"),
+            ("GET", "/api/google/connect"),
+            ("DELETE", "/api/api-keys/1"),
+            ("GET", "/api/oauth/requests/req"),
+            ("POST", "/api/oauth/requests/req"),
+            ("DELETE", "/api/oauth/connections/1"),
+            ("DELETE", "/api/auth/me"),
+        ] {
+            assert_eq!(status(&app, method, path, key).await, StatusCode::UNAUTHORIZED, "{method} {path}");
+        }
+        assert_eq!(status(&app, "GET", "/api/tasks", key).await, StatusCode::OK);
+        assert_eq!(status(&app, "GET", "/api/me", key).await, StatusCode::OK);
+
+        // A signed-in person still reaches them, from the web (cookie) or a native app (bearer).
+        let cookie = ("cookie", "toodue_session=sess");
+        let native = ("authorization", "Bearer sess");
+        assert_eq!(status(&app, "GET", "/api/api-keys", cookie).await, StatusCode::OK);
+        assert_eq!(status(&app, "GET", "/api/api-keys", native).await, StatusCode::OK);
+        assert_eq!(status(&app, "POST", "/api/auth/link-token", native).await, StatusCode::OK);
+
+        // The native app's browser handoff: a one-use link token opens Google connect.
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/auth/link-token")
+            .header("authorization", "Bearer sess")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"path":"/google/connect"}"#))
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        let body = axum::body::to_bytes(res.into_body(), 4096).await.unwrap();
+        let token = serde_json::from_slice::<serde_json::Value>(&body).unwrap()["token"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let path = format!("/api/google/connect?link_token={token}");
+        assert_ne!(status(&app, "GET", &path, ("x-none", "1")).await, StatusCode::UNAUTHORIZED);
+    }
 }
