@@ -341,6 +341,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn login_and_signup_are_rate_limited_per_source() {
+        let app = router(state().await);
+        // Unique peers so other tests' traffic doesn't count against these buckets.
+        let n = u8::from_str_radix(&auth::random_token()[..2], 16).unwrap();
+        let (a, b) = (format!("198.51.{n}.1:5000"), format!("198.51.{n}.2:5000"));
+        let send = |path: &'static str, peer: String, body: String| {
+            let app = app.clone();
+            async move {
+                let mut req = Request::builder()
+                    .method("POST")
+                    .uri(path)
+                    .header("content-type", "application/json")
+                    // Not trusted: TRUST_PROXY_HEADERS is unset, so this must be ignored.
+                    .header("x-forwarded-for", "203.0.113.7")
+                    .body(Body::from(body))
+                    .unwrap();
+                req.extensions_mut()
+                    .insert(axum::extract::ConnectInfo::<SocketAddr>(peer.parse().unwrap()));
+                app.oneshot(req).await.unwrap().status()
+            }
+        };
+        let login = |i: usize| format!(r#"{{"email":"ip{i}-{n}@example.test","password":"wrong"}}"#);
+        for i in 0..20 {
+            assert_eq!(send("/api/auth/login", a.clone(), login(i)).await, StatusCode::BAD_REQUEST);
+        }
+        assert_eq!(send("/api/auth/login", a.clone(), login(20)).await, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(send("/api/auth/login", b.clone(), login(21)).await, StatusCode::BAD_REQUEST);
+
+        // Sign-up: ten per hour per source (rejected bodies still count).
+        let signup = r#"{"email":"bad","password":"x","name":"x"}"#.to_string();
+        for _ in 0..10 {
+            assert_ne!(send("/api/auth/register", b.clone(), signup.clone()).await, StatusCode::TOO_MANY_REQUESTS);
+        }
+        assert_eq!(send("/api/auth/register", b.clone(), signup).await, StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[tokio::test]
     async fn api_keys_are_refused_on_account_routes_but_work_on_resources() {
         let app = router(state().await);
         let key = ("authorization", "Bearer tdue_testkey");

@@ -132,7 +132,9 @@ CREATE TABLE IF NOT EXISTS oauth_clients (
   name          TEXT NOT NULL,
   client_uri    TEXT,
   redirect_uris TEXT NOT NULL,
-  created_at    TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+  created_at    TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+  -- 1 once anyone has approved it: kept by cleanup even after its grants are removed.
+  authorized    INTEGER NOT NULL DEFAULT 0
 );
 
 -- No public redirects: pre-integration servers must not authorize this row.

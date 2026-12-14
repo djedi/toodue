@@ -27,7 +27,14 @@ impl ApiError {
     pub fn too_many_requests() -> Self {
         Self(
             StatusCode::TOO_MANY_REQUESTS,
-            "too many attempts, please wait a few minutes and try again".into(),
+            "too many attempts, please try again later".into(),
+        )
+    }
+
+    pub fn busy() -> Self {
+        Self(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the server is busy, please try again in a moment".into(),
         )
     }
 

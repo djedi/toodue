@@ -17,19 +17,19 @@ pub struct Limit {
     pub name: &'static str,
     pub max: u32,
     pub window: Duration,
-    /// Shared budget for keys that arrive while the table is full.
+    /// Shared budget for keys that arrive while the table is full; never above `max`, so no
+    /// source or email gets more than its advertised quota.
     pub overflow_max: u32,
 }
 
 pub const LOGIN_PER_IP: Limit =
-    Limit { name: "login-ip", max: 20, window: Duration::from_secs(600), overflow_max: 200 };
-/// Overflow can't exceed the per-email ceiling: one address must never get more guesses.
+    Limit { name: "login-ip", max: 20, window: Duration::from_secs(600), overflow_max: 20 };
 pub const LOGIN_PER_EMAIL: Limit =
     Limit { name: "login-email", max: 10, window: Duration::from_secs(600), overflow_max: 10 };
 pub const REGISTER_PER_IP: Limit =
-    Limit { name: "register-ip", max: 10, window: Duration::from_secs(3600), overflow_max: 100 };
+    Limit { name: "register-ip", max: 10, window: Duration::from_secs(3600), overflow_max: 10 };
 pub const OAUTH_REGISTER_PER_IP: Limit =
-    Limit { name: "oauth-register-ip", max: 20, window: Duration::from_secs(3600), overflow_max: 200 };
+    Limit { name: "oauth-register-ip", max: 20, window: Duration::from_secs(3600), overflow_max: 20 };
 
 #[derive(Default)]
 struct Table {

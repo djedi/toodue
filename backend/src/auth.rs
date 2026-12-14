@@ -307,11 +307,17 @@ fn session_cookie(token: &str, max_age: i64, secure: bool) -> String {
 // Argon2 is memory-hungry; cap how many hashes run at once so a burst of logins can't exhaust RAM.
 static ARGON2_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 
-async fn hash_password(password: String) -> ApiResult<String> {
-    let slot = ARGON2_SLOTS
-        .acquire()
+/// A hashing slot, or "busy" if none frees up soon: under a flood, requests are turned away
+/// instead of queueing without bound behind it. Known and unknown emails wait the same way.
+async fn argon2_slot() -> ApiResult<tokio::sync::SemaphorePermit<'static>> {
+    tokio::time::timeout(std::time::Duration::from_secs(5), ARGON2_SLOTS.acquire())
         .await
-        .map_err(|_| ApiError::internal("could not hash password"))?;
+        .map_err(|_| ApiError::busy())?
+        .map_err(|_| ApiError::internal("internal error"))
+}
+
+async fn hash_password(password: String) -> ApiResult<String> {
+    let slot = argon2_slot().await?;
     tokio::task::spawn_blocking(move || {
         // Held until the hash finishes, even if the request is cancelled meanwhile.
         let _slot = slot;
@@ -339,10 +345,7 @@ async fn dummy_password_hash() -> ApiResult<String> {
 }
 
 async fn verify_password(password: String, hash: String, invalid_msg: &'static str) -> ApiResult<()> {
-    let slot = ARGON2_SLOTS
-        .acquire()
-        .await
-        .map_err(|_| ApiError::internal("internal error"))?;
+    let slot = argon2_slot().await?;
     tokio::task::spawn_blocking(move || {
         let _slot = slot;
         let parsed =

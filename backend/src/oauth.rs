@@ -783,6 +783,10 @@ pub async fn decide(
         .bind(&scope)
         .fetch_one(&mut *tx)
         .await?;
+        sqlx::query(&*crate::db::sql("UPDATE oauth_clients SET authorized = 1 WHERE id = ?"))
+            .bind(&req.client_id)
+            .execute(&mut *tx)
+            .await?;
         // Sow a Habit has its own fixed scope outside read/write/delete; nothing to narrow there.
         if req.client_id != sowahabit::CLIENT_ID {
             narrow_grant_credentials(&mut tx, grant_id, &scope).await?;
@@ -1218,11 +1222,12 @@ pub async fn cleanup(st: &AppState) {
         }
     }
     // Clients registered dynamically (tdc_…) or from metadata documents (https://… client ids)
-    // that never got a grant and have no pending request are abandoned after a day. Clients
-    // with grants, and the built-in rows, are kept.
+    // that were never approved and have no pending request are abandoned after a day. Clients
+    // anyone approved (even if later disconnected) and the built-in rows are kept.
     let cutoff = iso_in(Duration::days(-1));
     if let Err(e) = sqlx::query(&*crate::db::sql(
-        "DELETE FROM oauth_clients WHERE (substr(id, 1, 4) = 'tdc_' OR substr(id, 1, 8) = 'https://') AND created_at < ? \
+        "DELETE FROM oauth_clients WHERE (substr(id, 1, 4) = 'tdc_' OR substr(id, 1, 8) = 'https://') AND authorized = 0 \
+         AND created_at < ? \
          AND id NOT IN (SELECT client_id FROM oauth_grants) \
          AND id NOT IN (SELECT client_id FROM oauth_requests)",
     ))
@@ -1254,9 +1259,11 @@ mod tests {
                ('tdc_abandoned', 'A', '[]', '{old}'),
                ('https://agent.example/meta.json', 'M', '[]', '{old}'),
                ('tdc_granted', 'G', '[]', '{old}'),
+               ('tdc_disconnected', 'D', '[]', '{old}'),
                ('tdc_pending', 'P', '[]', '{old}'),
                ('tdc_recent', 'R', '[]', '2999-01-01T00:00:00.000Z');
              INSERT INTO oauth_grants (user_id, client_id, scope) VALUES (1, 'tdc_granted', 'read');
+             UPDATE oauth_clients SET authorized = 1 WHERE id IN ('tdc_granted', 'tdc_disconnected');
              INSERT INTO oauth_requests (id, client_id, redirect_uri, code_challenge, scope, expires_at)
                VALUES ('r1', 'tdc_pending', 'https://x/cb', 'c', 'read', '2999-01-01T00:00:00.000Z');"
         ))
@@ -1280,7 +1287,7 @@ mod tests {
         let ids: Vec<&str> = ids.iter().map(|(id,)| id.as_str()).collect();
         // The built-in Sow a Habit row comes from the schema and must survive too.
         assert!(ids.contains(&"sowahabit"), "{ids:?}");
-        for kept in ["tdc_granted", "tdc_pending", "tdc_recent"] {
+        for kept in ["tdc_granted", "tdc_disconnected", "tdc_pending", "tdc_recent"] {
             assert!(ids.contains(&kept), "{kept} missing from {ids:?}");
         }
         assert!(!ids.contains(&"tdc_abandoned") && !ids.contains(&"https://agent.example/meta.json"));

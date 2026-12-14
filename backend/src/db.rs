@@ -102,7 +102,38 @@ pub async fn connect(data_dir: &Path) -> Result<Database, sqlx::Error> {
     };
     sqlx::raw_sql(schema).execute(&pool).await?;
     ensure_task_repeat_columns(&pool, kind).await?;
+    ensure_oauth_client_authorized(&pool, kind).await?;
     Ok(Database { pool, kind })
+}
+
+/// Adds `oauth_clients.authorized` to databases created before it existed. Clients that
+/// already exist are marked authorized, so cleanup only ever prunes registrations made after
+/// the upgrade that were never approved.
+async fn ensure_oauth_client_authorized(pool: &AnyPool, kind: DbKind) -> Result<(), sqlx::Error> {
+    let exists: i64 = match kind {
+        DbKind::Postgres => {
+            sqlx::query_scalar(
+                "SELECT COUNT(*) FROM information_schema.columns \
+                 WHERE table_name = 'oauth_clients' AND column_name = 'authorized'",
+            )
+            .fetch_one(pool)
+            .await?
+        }
+        DbKind::Sqlite => {
+            sqlx::query_scalar(
+                "SELECT COUNT(*) FROM pragma_table_info('oauth_clients') WHERE name = 'authorized'",
+            )
+            .fetch_one(pool)
+            .await?
+        }
+    };
+    if exists == 0 {
+        sqlx::query("ALTER TABLE oauth_clients ADD COLUMN authorized INTEGER NOT NULL DEFAULT 0")
+            .execute(pool)
+            .await?;
+        sqlx::query("UPDATE oauth_clients SET authorized = 1").execute(pool).await?;
+    }
+    Ok(())
 }
 
 async fn ensure_task_repeat_columns(pool: &AnyPool, kind: DbKind) -> Result<(), sqlx::Error> {
