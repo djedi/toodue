@@ -62,7 +62,7 @@ def check_covers_schema() -> None:
     tables = {
         row[0]
         for row in probe.execute(
-            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT GLOB 'sqlite_*'"
         )
     }
     probe.close()
@@ -122,6 +122,22 @@ def main() -> int:
         "projects, sessions, users RESTART IDENTITY CASCADE;"
     )
 
+    # Postgres text can't hold NUL characters; find them before writing anything.
+    bad = []
+    for table, columns in TABLES:
+        if not table_exists(conn, table):
+            continue
+        available = [c for c in columns if c in table_columns(conn, table)]
+        for row in conn.execute(f"SELECT rowid AS __rowid, * FROM {q_ident(table)}"):
+            for c in available:
+                if isinstance(row[c], str) and "\x00" in row[c]:
+                    bad.append(f"{table} rowid {row['__rowid']} column {c}")
+    if bad:
+        print("NUL characters can't be stored in Postgres; fix these rows first:", file=sys.stderr)
+        for b in bad:
+            print(f"  {b}", file=sys.stderr)
+        return 1
+
     for table, columns in TABLES:
         if not table_exists(conn, table):
             continue
@@ -143,15 +159,18 @@ def main() -> int:
         "ON CONFLICT (id) DO UPDATE SET redirect_uris = '[]';"
     )
 
+    # Continue ids after SQLite's high-water mark, not just the largest surviving id: ids of
+    # deleted rows (say, a deleted user still named in a report) must never be handed out again.
+    high_water = {}
+    if table_exists(conn, "sqlite_sequence"):
+        high_water = {r["name"]: int(r["seq"]) for r in conn.execute("SELECT name, seq FROM sqlite_sequence")}
     for table in SEQUENCE_TABLES:
+        seq = high_water.get(table, 0)
         print(
             "SELECT setval(pg_get_serial_sequence('"
             + table
-            + "', 'id'), COALESCE((SELECT MAX(id) FROM "
-            + q_ident(table)
-            + "), 1), (SELECT COUNT(*) > 0 FROM "
-            + q_ident(table)
-            + "));"
+            + f"', 'id'), GREATEST(COALESCE((SELECT MAX(id) FROM {q_ident(table)}), 0), {seq}, 1), "
+            + f"GREATEST(COALESCE((SELECT MAX(id) FROM {q_ident(table)}), 0), {seq}) > 0);"
         )
 
     print("COMMIT;")

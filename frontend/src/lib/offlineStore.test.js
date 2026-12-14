@@ -453,3 +453,28 @@ test('a large offline reorder is sent in batches the server accepts', async () =
   await replayQueuedOperations({ request: async (m, path, body) => (sizes.push(body.items.length), {}) }, storage);
   assert.deepEqual(sizes, [500, 500, 201]);
 });
+
+test('a large reorder interrupted mid-way resumes after the last accepted batch', async () => {
+  const storage = createMemoryStorage();
+  const items = Array.from({ length: 1100 }, (_, i) => ({ id: i + 1, parent_id: null, sort_order: i }));
+  queueProjectReorder(items, storage);
+  let calls = 0;
+  await assert.rejects(
+    replayQueuedOperations(
+      { request: async () => (++calls === 2 ? Promise.reject(new Error('offline')) : {}) },
+      storage
+    ),
+    /offline/
+  );
+  const firsts = [];
+  await replayQueuedOperations({ request: async (m, path, body) => (firsts.push(body.items[0].id), {}) }, storage);
+  assert.deepEqual(firsts, [501, 1001]);
+});
+
+test('reordering an unsynced project among its siblings still lets deleting it discard everything', () => {
+  const storage = createMemoryStorage();
+  queueProjectCreate(createOfflineProject({ name: 'Temp' }, { userId: 7, tempId: -60 }), storage);
+  queueProjectReorder([{ id: 5, parent_id: null, sort_order: 0 }, { id: -60, parent_id: null, sort_order: 1 }], storage);
+  queueProjectDelete(-60, storage);
+  assert.deepEqual(queued(storage), [{ type: 'project.reorder', items: [{ id: 5, parent_id: null, sort_order: 0 }] }]);
+});

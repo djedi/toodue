@@ -226,7 +226,7 @@ const REORDER_BATCH = 500;
 
 export function queueProjectDelete(id, storage) {
   const queue = loadQueue(storage);
-  if (pendingCreate(queue, 'project.create', id) && !hasOutsideReferences(queue, unsyncedSubtree(queue, id))) {
+  if (pendingCreate(queue, 'project.create', id) && !hasOutsideReferences(queue, unsyncedSubtree(queue, id), id)) {
     saveQueue(dropUnsyncedProject(queue, id), storage);
   } else {
     // Already sent, or other queued work moved into it: create it, then delete it for real so
@@ -288,17 +288,19 @@ function unsyncedTasksIn(queue, projects) {
 // True when a queued move crosses the subtree's edge: something moved in (discarding would
 // leave the move pointing at an id that will never exist) or something moved out (discarding
 // would lose it). Either way the server must replay the moves and then cascade the delete.
-function hasOutsideReferences(queue, projects) {
+function hasOutsideReferences(queue, projects, root) {
+  // The project being discarded can be moved or reordered anywhere: it goes either way.
+  const crosses = (id, parentId) => id !== root && projects.has(parentId) !== projects.has(id);
   const tasks = unsyncedTasksIn(queue, projects);
   return queue.some((op) => {
     if (op.type === 'task.patch' && op.body?.project_id !== undefined) {
       return projects.has(op.body.project_id) !== tasks.has(op.id);
     }
     if (op.type === 'project.patch' && op.body?.parent_id !== undefined) {
-      return projects.has(op.body.parent_id) !== projects.has(op.id);
+      return crosses(op.id, op.body.parent_id);
     }
     if (op.type === 'project.reorder') {
-      return op.items.some((item) => projects.has(item.parent_id) !== projects.has(item.id));
+      return op.items.some((item) => crosses(item.id, item.parent_id));
     }
     return false;
   });
@@ -393,7 +395,12 @@ function normalizeCreateBody(body) {
   return rest;
 }
 
-async function replayOperation(op, client, idMap) {
+// `ctx.signedOut()` says the queue changed hands mid-operation; `ctx.progress(items)` records
+// what's left of a multi-request reorder so a retry resumes there.
+async function replayOperation(op, client, idMap, ctx = {}) {
+  const stillOurs = () => {
+    if (ctx.signedOut?.()) throw new Error('Signed out');
+  };
   let mapped = remapQueuedOp(op, idMap);
   // Older versions queued offline reorders as PATCHes, which can't change sort order: send
   // them as the reorder they were.
@@ -401,6 +408,7 @@ async function replayOperation(op, client, idMap) {
     const { sort_order, parent_id, ...rest } = mapped.body;
     if (Object.keys(rest).filter((k) => k !== 'id').length) {
       await client.request('PATCH', `/projects/${mapped.id}`, rest);
+      stillOurs();
     }
     mapped = { type: 'project.reorder', items: [{ id: mapped.id, parent_id: parent_id ?? null, sort_order }] };
   }
@@ -430,7 +438,12 @@ async function replayOperation(op, client, idMap) {
       return;
     case 'project.reorder':
       for (let i = 0; i < mapped.items.length; i += REORDER_BATCH) {
+        if (i > 0) stillOurs();
         await client.request('POST', '/projects/reorder', { items: mapped.items.slice(i, i + REORDER_BATCH) });
+        if (i + REORDER_BATCH < mapped.items.length) {
+          stillOurs();
+          ctx.progress?.(mapped.items.slice(i + REORDER_BATCH));
+        }
       }
       return;
     default:
@@ -490,7 +503,14 @@ async function drain(client, storage, signedOut) {
       op.inFlight = true;
       saveQueue(queue, storage);
       try {
-        await replayOperation(op, client, idMap);
+        await replayOperation(op, client, idMap, {
+          signedOut,
+          progress: (items) => {
+            const current = loadQueue(storage);
+            for (const item of current) if (item.seq === op.seq) item.items = items;
+            saveQueue(current, storage);
+          }
+        });
       } catch (err) {
         if (signedOut()) throw err;
         const current = loadQueue(storage);
