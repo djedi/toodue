@@ -352,13 +352,16 @@ pub async fn remove(
     }
     let cte = "WITH RECURSIVE sub(id) AS ( \
         SELECT id FROM projects WHERE id = ? \
-        UNION ALL \
+        UNION \
         SELECT p.id FROM projects p JOIN sub ON p.parent_id = sub.id)";
     let mut deleted_projects: Vec<(i64,)> =
         sqlx::query_as(&*crate::db::sql(&format!("{cte} SELECT id FROM sub ORDER BY id")))
             .bind(id)
             .fetch_all(&mut *tx)
             .await?;
+    if deleted_projects.is_empty() {
+        return Err(ApiError::not_found()); // deleted by a concurrent request
+    }
     if st.db.kind == crate::db::DbKind::Postgres {
         // Lock the subtree so nothing moves in or out until we commit: moving a row out needs
         // its lock, and moving one in (project or task) takes a key-share lock on its new
@@ -376,6 +379,9 @@ pub async fn remove(
                     .bind(id)
                     .fetch_all(&mut *tx)
                     .await?;
+            if again.is_empty() {
+                return Err(ApiError::not_found()); // deleted by a concurrent request
+            }
             if again == deleted_projects {
                 break;
             }

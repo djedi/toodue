@@ -246,14 +246,22 @@ function unsyncedSubtree(queue, id) {
   return projects;
 }
 
-// True when a synced task or project has been moved into the unsynced subtree: discarding the
-// subtree would leave that move pointing at an id that will never exist.
+// True when a queued move crosses the subtree's edge: something moved in (discarding would
+// leave the move pointing at an id that will never exist) or something moved out (discarding
+// would lose it). Either way the server must replay the moves and then cascade the delete.
 function hasOutsideReferences(queue, projects) {
-  return queue.some(
-    (op) =>
-      (op.type === 'task.patch' && projects.has(op.body?.project_id)) ||
-      (op.type === 'project.patch' && !projects.has(op.id) && projects.has(op.body?.parent_id))
+  const tasks = new Set(
+    queue.filter((op) => op.type === 'task.create' && projects.has(op.body?.project_id)).map((op) => op.tempId)
   );
+  return queue.some((op) => {
+    if (op.type === 'task.patch' && op.body?.project_id !== undefined) {
+      return projects.has(op.body.project_id) !== tasks.has(op.id);
+    }
+    if (op.type === 'project.patch' && op.body?.parent_id !== undefined) {
+      return projects.has(op.body.parent_id) !== projects.has(op.id);
+    }
+    return false;
+  });
 }
 
 function dropUnsyncedProject(queue, id) {
@@ -382,7 +390,6 @@ async function replayLocked(client, storage) {
   const initial = loadQueue(storage);
   if (!initial.length) {
     // Another tab may have replayed it while we waited for the lock: still pick up its result.
-    storageOrDefault(storage).removeItem(ID_MAP_KEY);
     await client.refresh?.();
     return { replayed: 0 };
   }
@@ -414,7 +421,9 @@ async function replayLocked(client, storage) {
     const current = loadQueue(storage).filter((item) => item.seq !== op.seq);
     saveQueue(current.map((item) => remapQueuedOp(item, idMap)), storage);
   }
-  s.removeItem(ID_MAP_KEY);
+  // Keep the id map: the UI may still show (and edit) temporary rows until it has refreshed.
+  // It only grows by one entry per offline create, so keep the newest few hundred.
+  s.setItem(ID_MAP_KEY, JSON.stringify([...idMap].slice(-500)));
   await client.refresh?.();
   return { replayed };
 }

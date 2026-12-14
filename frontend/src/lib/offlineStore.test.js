@@ -317,3 +317,25 @@ test('a retry resolves edits queued against a create acknowledged by an earlier 
     ['PATCH', '/tasks/700', { name: 'A2' }]
   ]);
 });
+
+test('deleting an unsynced parent keeps an unsynced child that was moved out of it', async () => {
+  const storage = createMemoryStorage();
+  queueProjectCreate(createOfflineProject({ name: 'A' }, { userId: 7, tempId: -80 }), storage);
+  queueProjectCreate(createOfflineProject({ name: 'B', parent_id: -80 }, { userId: 7, tempId: -81 }), storage);
+  queueProjectCreate(createOfflineProject({ name: 'C' }, { userId: 7, tempId: -82 }), storage);
+  queueProjectPatch(-81, { parent_id: -82 }, storage);
+  queueProjectDelete(-80, storage);
+  const sent = [];
+  let next = 1;
+  await replayQueuedOperations(
+    { request: async (m, path, body) => (sent.push([m, path, body]), { id: next++ }) },
+    storage
+  );
+  assert.deepEqual(sent.map(([m, path]) => `${m} ${path}`), [
+    'POST /projects',
+    'POST /projects',
+    'POST /projects',
+    'PATCH /projects/2',
+    'DELETE /projects/1'
+  ]);
+});
