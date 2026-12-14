@@ -123,21 +123,24 @@ impl<S: Send + Sync> FromRequestParts<S> for ClientIp {
     type Rejection = std::convert::Infallible;
 
     async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Self::Rejection> {
-        // The proxy's own hop is the last value of the last X-Forwarded-For field.
-        let forwarded = trust_proxy_headers()
-            .then(|| parts.headers.get_all("x-forwarded-for").iter().next_back())
-            .flatten()
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.rsplit(',').next())
-            .map(str::trim)
-            .and_then(|v| v.parse::<IpAddr>().ok());
-        let peer = parts
-            .extensions
-            .get::<ConnectInfo<SocketAddr>>()
-            .map(|ConnectInfo(addr)| addr.ip());
-        let ip = forwarded.or(peer).map_or_else(|| "unknown".to_string(), source_key);
-        Ok(ClientIp(ip))
+        Ok(client_ip(parts, trust_proxy_headers()))
     }
+}
+
+fn client_ip(parts: &Parts, trust_forwarded: bool) -> ClientIp {
+    // The proxy's own hop is the last value of the last X-Forwarded-For field.
+    let forwarded = trust_forwarded
+        .then(|| parts.headers.get_all("x-forwarded-for").iter().next_back())
+        .flatten()
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.rsplit(',').next())
+        .map(str::trim)
+        .and_then(|v| v.parse::<IpAddr>().ok());
+    let peer = parts
+        .extensions
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ConnectInfo(addr)| addr.ip());
+    ClientIp(forwarded.or(peer).map_or_else(|| "unknown".to_string(), source_key))
 }
 
 #[cfg(test)]
@@ -152,6 +155,21 @@ mod tests {
         }
         assert!(!allow(&limit, "1.2.3.4"));
         assert!(allow(&limit, "5.6.7.8"));
+    }
+
+    #[test]
+    fn forwarded_for_counts_only_when_trusted() {
+        let (mut parts, ()) = axum::http::Request::builder()
+            .header("x-forwarded-for", "203.0.113.1")
+            .header("x-forwarded-for", "198.51.100.9, 203.0.113.7")
+            .body(())
+            .unwrap()
+            .into_parts();
+        parts
+            .extensions
+            .insert(ConnectInfo::<SocketAddr>("192.0.2.5:4000".parse().unwrap()));
+        assert_eq!(client_ip(&parts, true).0, "203.0.113.7");
+        assert_eq!(client_ip(&parts, false).0, "192.0.2.5");
     }
 
     #[test]

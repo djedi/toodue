@@ -507,7 +507,9 @@ pub async fn login(
         // Spend the same Argon2 time as a real check, so response timing doesn't reveal which
         // emails have accounts.
         let dummy = dummy_password_hash().await?;
-        let _ = verify_password(b.password, dummy, "invalid email or password").await;
+        // The mismatch is certain; any other outcome (busy, internal) is passed on exactly as a
+        // real check would, so the response can't tell the two cases apart either.
+        verify_password(b.password, dummy, "invalid email or password").await?;
         return Err(ApiError::bad_request("invalid email or password"));
     };
     verify_password(b.password, hash, "invalid email or password").await?;

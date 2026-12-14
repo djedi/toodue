@@ -111,10 +111,12 @@ pub async fn connect(data_dir: &Path) -> Result<Database, sqlx::Error> {
 /// the upgrade that were never approved.
 async fn ensure_oauth_client_authorized(pool: &AnyPool, kind: DbKind) -> Result<(), sqlx::Error> {
     let exists: i64 = match kind {
+        // The table the connection's search path resolves, not any schema's oauth_clients.
         DbKind::Postgres => {
             sqlx::query_scalar(
-                "SELECT COUNT(*) FROM information_schema.columns \
-                 WHERE table_name = 'oauth_clients' AND column_name = 'authorized'",
+                "SELECT COUNT(*) FROM pg_attribute \
+                 WHERE attrelid = to_regclass('oauth_clients') AND attname = 'authorized' \
+                 AND NOT attisdropped",
             )
             .fetch_one(pool)
             .await?
@@ -128,10 +130,16 @@ async fn ensure_oauth_client_authorized(pool: &AnyPool, kind: DbKind) -> Result<
         }
     };
     if exists == 0 {
+        // One transaction: a crash between adding the column and backfilling it must not leave
+        // existing clients looking unapproved.
+        let mut tx = pool.begin().await?;
         sqlx::query("ALTER TABLE oauth_clients ADD COLUMN authorized INTEGER NOT NULL DEFAULT 0")
-            .execute(pool)
+            .execute(&mut *tx)
             .await?;
-        sqlx::query("UPDATE oauth_clients SET authorized = 1").execute(pool).await?;
+        sqlx::query("UPDATE oauth_clients SET authorized = 1")
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
     }
     Ok(())
 }

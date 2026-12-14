@@ -325,12 +325,18 @@ mod tests {
         let app = router(state().await);
         let email = format!("limit-{}@example.test", auth::random_token());
         let mut statuses = Vec::new();
-        for _ in 0..11 {
+        for i in 0..11 {
+            // Casing and surrounding spaces vary, but it's the same account.
+            let variant = match i % 3 {
+                0 => email.clone(),
+                1 => email.to_uppercase(),
+                _ => format!("  {email} "),
+            };
             let req = Request::builder()
                 .method("POST")
                 .uri("/api/auth/login")
                 .header("content-type", "application/json")
-                .body(Body::from(format!(r#"{{"email":"{}","password":"wrong"}}"#, email.to_uppercase())))
+                .body(Body::from(format!(r#"{{"email":"{variant}","password":"wrong"}}"#)))
                 .unwrap();
             statuses.push(app.clone().oneshot(req).await.unwrap().status());
         }
@@ -353,8 +359,9 @@ mod tests {
                     .method("POST")
                     .uri(path)
                     .header("content-type", "application/json")
-                    // Not trusted: TRUST_PROXY_HEADERS is unset, so this must be ignored.
-                    .header("x-forwarded-for", "203.0.113.7")
+                    // The same address either way, so the test holds whether or not
+                    // TRUST_PROXY_HEADERS is set (trust itself is unit-tested in ratelimit).
+                    .header("x-forwarded-for", peer.split(':').next().unwrap())
                     .body(Body::from(body))
                     .unwrap();
                 req.extensions_mut()
@@ -375,6 +382,33 @@ mod tests {
             assert_ne!(send("/api/auth/register", b.clone(), signup.clone()).await, StatusCode::TOO_MANY_REQUESTS);
         }
         assert_eq!(send("/api/auth/register", b.clone(), signup).await, StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[tokio::test]
+    async fn oauth_client_registration_is_rate_limited_per_source() {
+        let app = router(state().await);
+        let n = u8::from_str_radix(&auth::random_token()[..2], 16).unwrap();
+        let send = |peer: String| {
+            let app = app.clone();
+            async move {
+                let mut req = Request::builder()
+                    .method("POST")
+                    .uri("/oauth/register")
+                    .header("content-type", "application/json")
+                    .header("x-forwarded-for", peer.split(':').next().unwrap().to_string())
+                    .body(Body::from(r#"{"client_name":"T","redirect_uris":["https://example.test/cb"]}"#))
+                    .unwrap();
+                req.extensions_mut()
+                    .insert(axum::extract::ConnectInfo::<SocketAddr>(peer.parse().unwrap()));
+                app.oneshot(req).await.unwrap().status()
+            }
+        };
+        let (a, b) = (format!("192.0.{n}.10:1"), format!("192.0.{n}.11:1"));
+        for _ in 0..20 {
+            assert_eq!(send(a.clone()).await, StatusCode::CREATED);
+        }
+        assert_eq!(send(a).await, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(send(b).await, StatusCode::CREATED);
     }
 
     #[tokio::test]
