@@ -765,8 +765,8 @@ pub async fn create(
         Some(p) => {
             if st.db.kind == crate::db::DbKind::Postgres {
                 // Same lock order as project deletion (project, then task) so the two can't
-                // deadlock: lock the parent's project, then the parent, and retry if the parent
-                // moved in between.
+                // deadlock: lock the parent's project, then the parent. If the parent moved in
+                // between, start over in a fresh transaction so no lock is held while retrying.
                 let mut found = None;
                 for _ in 0..5 {
                     let Some((pid,)) = sqlx::query_as::<_, (i64,)>(
@@ -787,10 +787,12 @@ pub async fn create(
                             .bind(p.id)
                             .fetch_optional(&mut *tx)
                             .await?;
-                    if now == Some((pid,)) {
+                    if now == Some((pid,)) || now.is_none() {
                         found = now;
                         break;
                     }
+                    tx.rollback().await?;
+                    tx = st.db.pool.begin().await?;
                 }
                 found
             } else {
@@ -1020,6 +1022,8 @@ pub async fn update(
         let mut projects: Vec<i64> = rows.iter().map(|(_, pid)| *pid).collect();
         projects.sort_unstable();
         projects.dedup();
+        // The destination too, checked again here so a revocation can't slip in before the move.
+        projects.extend(b.project_id);
         for pid in projects {
             let ok: Option<(i64,)> = sqlx::query_as(&*crate::db::sql(
                 "SELECT 1 FROM project_members WHERE project_id = ? AND user_id = ?",
@@ -1031,7 +1035,9 @@ pub async fn update(
             if ok.is_none() {
                 return Err(ApiError::forbidden());
             }
-            source_projects.push(pid);
+            if Some(pid) != b.project_id {
+                source_projects.push(pid);
+            }
         }
         subtree = rows.into_iter().map(|(tid, _)| tid).collect();
     }

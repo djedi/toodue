@@ -431,9 +431,9 @@ function dropProjectLocally(id, { cascade = false } = {}) {
   unselect(data.tasks.filter((t) => dropped.has(t.project_id)).map((t) => t.id));
   const goneTasks = new Set(data.tasks.filter((t) => dropped.has(t.project_id)).map((t) => t.id));
   data.tasks = data.tasks.filter((t) => !dropped.has(t.project_id));
-  // A subtask elsewhere whose parent went with the project becomes a task of its own, as on
-  // the server.
-  for (const t of data.tasks) if (goneTasks.has(t.parent_id)) t.parent_id = null;
+  // After a real delete, a subtask elsewhere whose parent went with the project becomes a task
+  // of its own, as on the server. (Losing access to a project changes nothing on the server.)
+  if (cascade) for (const t of data.tasks) if (goneTasks.has(t.parent_id)) t.parent_id = null;
   if (ui.view === 'project' && dropped.has(ui.projectId)) navigate('projects');
 }
 
@@ -587,17 +587,28 @@ function projectTask(id) {
   followParent(id, t.project_id);
 }
 
-function followParent(parentId, projectId, seen = new Set()) {
-  for (const child of data.tasks) {
-    if (child.parent_id !== parentId || seen.has(child.id)) continue;
-    seen.add(child.id);
-    if (child.project_id !== projectId && taskEdits.has(child.id)) {
-      projectTask(child.id); // its own projection picks up the parent's project
-      continue;
+function followParent(parentId, projectId) {
+  const children = new Map();
+  for (const t of data.tasks) {
+    if (t.parent_id == null) continue;
+    if (!children.has(t.parent_id)) children.set(t.parent_id, []);
+    children.get(t.parent_id).push(t);
+  }
+  if (!children.has(parentId)) return; // nothing below it: the common case for any edit
+  const seen = new Set();
+  const stack = [parentId];
+  while (stack.length) {
+    for (const child of children.get(stack.pop()) ?? []) {
+      if (seen.has(child.id)) continue;
+      seen.add(child.id);
+      if (child.project_id !== projectId && taskEdits.has(child.id)) {
+        projectTask(child.id); // its own projection picks up the parent's project
+        continue;
+      }
+      child.project_id = projectId;
+      // Keep walking even through a child already in place: its own children may not be.
+      stack.push(child.id);
     }
-    child.project_id = projectId;
-    // Keep walking even through a child already in place: its own children may not be.
-    followParent(child.id, projectId, seen);
   }
 }
 
