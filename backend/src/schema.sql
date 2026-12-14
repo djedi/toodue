@@ -183,6 +183,8 @@ CREATE TABLE IF NOT EXISTS oauth_tokens (
 
 CREATE INDEX IF NOT EXISTS idx_oauth_grants_user ON oauth_grants(user_id);
 CREATE INDEX IF NOT EXISTS idx_oauth_tokens_grant ON oauth_tokens(grant_id);
+CREATE INDEX IF NOT EXISTS idx_oauth_grants_client ON oauth_grants(client_id);
+CREATE INDEX IF NOT EXISTS idx_oauth_requests_client ON oauth_requests(client_id);
 
 CREATE TABLE IF NOT EXISTS oauth_sowahabit_families (
   revocation_hash TEXT PRIMARY KEY,

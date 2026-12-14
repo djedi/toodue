@@ -662,6 +662,12 @@ async fn legacy_public_flow_stays_broad_and_outside_the_sowahabit_scope() {
     .unwrap()
     .0;
     let public_code = query_value(str_field(&callback, "redirect_to"), "code");
+    // Approval is remembered on the client, so cleanup keeps it even after a disconnect.
+    let authorized: i64 = sqlx::query_scalar("SELECT authorized FROM oauth_clients WHERE id = 'tdc_test'")
+        .fetch_one(&st.db.pool)
+        .await
+        .unwrap();
+    assert_eq!(authorized, 1);
     failure(exchange(&st, &public_code, &[]).await, "invalid_grant").await;
     let tokens = body(
         exchange(

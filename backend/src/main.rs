@@ -245,7 +245,10 @@ fn router(state: AppState) -> Router {
             "/.well-known/oauth-authorization-server",
             get(oauth::authorization_server_metadata),
         )
-        .route("/oauth/register", post(oauth::register))
+        .route(
+            "/oauth/register",
+            post(oauth::register).layer(DefaultBodyLimit::max(64 * 1024)),
+        )
         .route("/oauth/token", post(oauth::token))
         .route("/oauth/revoke", post(oauth::revoke))
         .layer(

@@ -310,6 +310,20 @@ static ARGON2_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(
 /// A hashing slot, or "busy" if none frees up soon: under a flood, requests are turned away
 /// instead of queueing without bound behind it. Known and unknown emails wait the same way.
 async fn argon2_slot() -> ApiResult<tokio::sync::SemaphorePermit<'static>> {
+    // At most this many requests may wait for a slot; beyond it, answer busy right away.
+    static WAITING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    const MAX_WAITING: usize = 64;
+    struct Waiting;
+    impl Drop for Waiting {
+        fn drop(&mut self) {
+            WAITING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    if WAITING.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= MAX_WAITING {
+        WAITING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        return Err(ApiError::busy());
+    }
+    let _waiting = Waiting;
     tokio::time::timeout(std::time::Duration::from_secs(5), ARGON2_SLOTS.acquire())
         .await
         .map_err(|_| ApiError::busy())?

@@ -289,6 +289,13 @@ pub async fn register(
             "between 1 and 10 redirect_uris are required",
         ));
     }
+    // Registration is anonymous: keep what each row can store small.
+    if b.redirect_uris.iter().chain(&b.client_uri).any(|u| u.len() > 2048) {
+        return Err(OAuthError::bad(
+            "invalid_client_metadata",
+            "URIs must be at most 2048 bytes",
+        ));
+    }
     if let Some(bad) = b.redirect_uris.iter().find(|u| !valid_redirect_uri(u)) {
         return Err(OAuthError::bad(
             "invalid_redirect_uri",
