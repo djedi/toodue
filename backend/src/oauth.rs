@@ -116,9 +116,13 @@ fn is_disallowed_ip(ip: IpAddr) -> bool {
             v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
-                // Unique local (fc00::/7) and link-local (fe80::/10)
+                // Unique local (fc00::/7), link-local (fe80::/10), deprecated site-local
+                // (fec0::/10), local-use NAT64 (64:ff9b:1::/48), documentation (2001:db8::/32)
                 || (seg0 & 0xfe00) == 0xfc00
                 || (seg0 & 0xffc0) == 0xfe80
+                || (seg0 & 0xffc0) == 0xfec0
+                || (seg0 == 0x64 && v6.segments()[1] == 0xff9b && v6.segments()[2] == 1)
+                || (seg0 == 0x2001 && v6.segments()[1] == 0xdb8)
         }
     }
 }

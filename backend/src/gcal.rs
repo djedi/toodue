@@ -755,7 +755,8 @@ pub async fn webhook(State(st): State<AppState>, headers: HeaderMap) -> StatusCo
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_string();
-    if channel.is_empty() || resource_state == "sync" {
+    // Only real change notifications ("exists"/"not_exists") trigger a sync.
+    if channel.is_empty() || !matches!(resource_state.as_str(), "exists" | "not_exists") {
         return StatusCode::OK;
     }
     let row: Option<(i64, Option<String>)> = sqlx::query_as(&*crate::db::sql(
@@ -767,10 +768,8 @@ pub async fn webhook(State(st): State<AppState>, headers: HeaderMap) -> StatusCo
     .ok()
     .flatten();
     if let Some((user_id, expected_resource)) = row {
-        if let Some(expected) = expected_resource {
-            if expected != resource_id {
-                return StatusCode::OK;
-            }
+        if expected_resource.as_deref().is_none_or(|e| e.is_empty() || e != resource_id) {
+            return StatusCode::OK;
         }
         let st = st.clone();
         tokio::spawn(async move {

@@ -103,4 +103,7 @@ test('parseNatural rejects garbage', () => {
   assert.equal(parseNatural('feb 30', TODAY), null);
   assert.equal(parseNatural('2026-02-31', TODAY), null);
   assert.equal(parseNatural('2026-13-01', TODAY), null);
+  assert.equal(parseNatural('0999-03-01', TODAY), '0999-03-01');
+  assert.equal(parseNatural('2028-02-29', TODAY), '2028-02-29');
+  assert.equal(parseNatural('2026-02-29', TODAY), null);
 });

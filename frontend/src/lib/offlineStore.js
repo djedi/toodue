@@ -436,9 +436,14 @@ async function replayLocked(client, storage) {
     const current = loadQueue(storage).filter((item) => item.seq !== op.seq);
     saveQueue(current.map((item) => remapQueuedOp(item, idMap)), storage);
   }
-  // Keep the id map: the UI may still show (and edit) temporary rows until it has refreshed.
-  // It only grows by one entry per offline create, so keep the newest few hundred.
-  s.setItem(ID_MAP_KEY, JSON.stringify([...idMap].slice(-500)));
+  // Keep the id map until sign-out: the UI may still show (and edit) temporary rows until it has
+  // refreshed. It holds one small pair per offline create.
+  s.setItem(ID_MAP_KEY, JSON.stringify([...idMap]));
   await client.refresh?.();
+  // An edit that failed during the refresh may have queued more work: send it now.
+  if (!signedOut() && loadQueue(storage).length) {
+    const more = await replayLocked(client, storage);
+    return { replayed: replayed + more.replayed };
+  }
   return { replayed };
 }
