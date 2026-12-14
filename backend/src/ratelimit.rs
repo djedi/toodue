@@ -17,15 +17,27 @@ pub struct Limit {
     pub name: &'static str,
     pub max: u32,
     pub window: Duration,
+    /// Shared budget for keys that arrive while the table is full.
+    pub overflow_max: u32,
 }
 
-pub const LOGIN_PER_IP: Limit = Limit { name: "login-ip", max: 20, window: Duration::from_secs(600) };
-pub const LOGIN_PER_EMAIL: Limit = Limit { name: "login-email", max: 10, window: Duration::from_secs(600) };
-pub const REGISTER_PER_IP: Limit = Limit { name: "register-ip", max: 10, window: Duration::from_secs(3600) };
+pub const LOGIN_PER_IP: Limit =
+    Limit { name: "login-ip", max: 20, window: Duration::from_secs(600), overflow_max: 200 };
+/// Overflow can't exceed the per-email ceiling: one address must never get more guesses.
+pub const LOGIN_PER_EMAIL: Limit =
+    Limit { name: "login-email", max: 10, window: Duration::from_secs(600), overflow_max: 10 };
+pub const REGISTER_PER_IP: Limit =
+    Limit { name: "register-ip", max: 10, window: Duration::from_secs(3600), overflow_max: 100 };
 pub const OAUTH_REGISTER_PER_IP: Limit =
-    Limit { name: "oauth-register-ip", max: 20, window: Duration::from_secs(3600) };
+    Limit { name: "oauth-register-ip", max: 20, window: Duration::from_secs(3600), overflow_max: 200 };
 
-type Windows = HashMap<&'static str, HashMap<String, (Instant, u32)>>;
+#[derive(Default)]
+struct Table {
+    keys: HashMap<String, (Instant, u32)>,
+    last_sweep: Option<Instant>,
+}
+
+type Windows = HashMap<&'static str, Table>;
 
 /// Hard cap on tracked keys per limit, so one endpoint's flood can't crowd out another's. Past
 /// it, finished windows are swept (at most every few seconds); if the limit's table is still
@@ -42,23 +54,21 @@ fn windows() -> &'static Mutex<Windows> {
 /// Counts a hit for `key` under `limit`; `false` once the key is over the limit for the
 /// current window.
 pub fn allow(limit: &Limit, key: &str) -> bool {
-    static LAST_SWEEP: Mutex<Option<Instant>> = Mutex::new(None);
     let now = Instant::now();
     let mut all = windows().lock().unwrap();
     let table = all.entry(limit.name).or_default();
-    if !table.contains_key(key) && table.len() >= MAX_KEYS_PER_LIMIT {
-        let mut last = LAST_SWEEP.lock().unwrap();
-        if last.is_none_or(|t| now.duration_since(t) >= SWEEP_EVERY) {
-            *last = Some(now);
-            table.retain(|_, (start, _)| now.duration_since(*start) < limit.window);
+    if !table.keys.contains_key(key) && table.keys.len() >= MAX_KEYS_PER_LIMIT {
+        if table.last_sweep.is_none_or(|t| now.duration_since(t) >= SWEEP_EVERY) {
+            table.last_sweep = Some(now);
+            table.keys.retain(|_, (start, _)| now.duration_since(*start) < limit.window);
         }
     }
-    let (key, max) = if !table.contains_key(key) && table.len() >= MAX_KEYS_PER_LIMIT {
-        (OVERFLOW, limit.max.saturating_mul(10))
+    let (key, max) = if !table.keys.contains_key(key) && table.keys.len() >= MAX_KEYS_PER_LIMIT {
+        (OVERFLOW, limit.overflow_max)
     } else {
         (key, limit.max)
     };
-    let entry = table.entry(key.to_string()).or_insert((now, 0));
+    let entry = table.keys.entry(key.to_string()).or_insert((now, 0));
     if now.duration_since(entry.0) >= limit.window {
         *entry = (now, 0);
     }
@@ -113,8 +123,9 @@ impl<S: Send + Sync> FromRequestParts<S> for ClientIp {
     type Rejection = std::convert::Infallible;
 
     async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Self::Rejection> {
+        // The proxy's own hop is the last value of the last X-Forwarded-For field.
         let forwarded = trust_proxy_headers()
-            .then(|| parts.headers.get("x-forwarded-for"))
+            .then(|| parts.headers.get_all("x-forwarded-for").iter().next_back())
             .flatten()
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.rsplit(',').next())
@@ -135,7 +146,7 @@ mod tests {
 
     #[test]
     fn blocks_after_the_limit_and_keys_are_independent() {
-        let limit = Limit { name: "test-limit", max: 3, window: Duration::from_secs(60) };
+        let limit = Limit { name: "test-limit", max: 3, window: Duration::from_secs(60), overflow_max: 3 };
         for _ in 0..3 {
             assert!(allow(&limit, "1.2.3.4"));
         }

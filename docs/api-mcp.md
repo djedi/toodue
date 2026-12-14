@@ -65,6 +65,8 @@ Tools call the same handlers as the app, so membership checks, validation, real-
 | `POST /oauth/token`                              | `authorization_code`, `refresh_token` (rotating).            |
 | `POST /oauth/revoke`                             | RFC 7009.                                                    |
 
+Client IDs from dynamic registration or metadata documents are removed after a day if they never received a grant and have no pending authorization; a client that cached such an ID must register again.
+
 App endpoints backing the UI, which need a signed-in session (web cookie or the native app's session token; not an API key): `GET/POST /api/oauth/requests/:id` (consent), `GET /api/oauth/connections`, `DELETE /api/oauth/connections/:id`. `GET /api/mcp/info` is public.
 
 Tokens: access tokens (`tdue_at_…`) last 1 hour; refresh tokens (`tdue_rt_…`) last 90 days and rotate on use. Only SHA-256 hashes are stored. OAuth tokens are accepted only at `/mcp`. Set `PUBLIC_URL` in production so metadata URLs are correct behind a proxy (otherwise they're derived from `X-Forwarded-Proto`/`X-Forwarded-Host`/`Host`).

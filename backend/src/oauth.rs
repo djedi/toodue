@@ -1239,6 +1239,54 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn cleanup_prunes_only_abandoned_registered_clients() {
+        sqlx::any::install_default_drivers();
+        let pool = sqlx::any::AnyPoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::raw_sql(include_str!("schema.sql")).execute(&pool).await.unwrap();
+        let old = "2000-01-01T00:00:00.000Z";
+        sqlx::raw_sql(&format!(
+            "INSERT INTO users (id, email, name, password_hash, ics_token) VALUES (1, 'a@example.test', 'A', 'x', 'a');
+             INSERT INTO oauth_clients (id, name, redirect_uris, created_at) VALUES
+               ('tdc_abandoned', 'A', '[]', '{old}'),
+               ('https://agent.example/meta.json', 'M', '[]', '{old}'),
+               ('tdc_granted', 'G', '[]', '{old}'),
+               ('tdc_pending', 'P', '[]', '{old}'),
+               ('tdc_recent', 'R', '[]', '2999-01-01T00:00:00.000Z');
+             INSERT INTO oauth_grants (user_id, client_id, scope) VALUES (1, 'tdc_granted', 'read');
+             INSERT INTO oauth_requests (id, client_id, redirect_uri, code_challenge, scope, expires_at)
+               VALUES ('r1', 'tdc_pending', 'https://x/cb', 'c', 'read', '2999-01-01T00:00:00.000Z');"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let st = AppState {
+            db: crate::db::Database { pool: pool.clone(), kind: crate::db::DbKind::Sqlite },
+            hub: crate::events::Hub::new(),
+            data_dir: std::env::temp_dir(),
+            http: reqwest::Client::new(),
+            oauth_states: Default::default(),
+            link_tokens: Default::default(),
+            sowahabit_secret: None,
+        };
+        cleanup(&st).await;
+        let ids: Vec<(String,)> = sqlx::query_as("SELECT id FROM oauth_clients ORDER BY id")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        let ids: Vec<&str> = ids.iter().map(|(id,)| id.as_str()).collect();
+        // The built-in Sow a Habit row comes from the schema and must survive too.
+        assert!(ids.contains(&"sowahabit"), "{ids:?}");
+        for kept in ["tdc_granted", "tdc_pending", "tdc_recent"] {
+            assert!(ids.contains(&kept), "{kept} missing from {ids:?}");
+        }
+        assert!(!ids.contains(&"tdc_abandoned") && !ids.contains(&"https://agent.example/meta.json"));
+    }
+
+    #[tokio::test]
     async fn narrowed_consent_stays_narrow_after_rewidening() {
         sqlx::any::install_default_drivers();
         let pool = sqlx::any::AnyPoolOptions::new()
