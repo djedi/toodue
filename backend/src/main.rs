@@ -423,7 +423,8 @@ mod tests {
              INSERT INTO projects (id, name, owner_id, parent_id) VALUES (11, 'Mine inside', 1, 10), (20, 'Theirs inside', 2, 10);
              INSERT INTO projects (id, name, owner_id, parent_id) VALUES (21, 'Theirs deeper', 2, 20);
              INSERT INTO project_members (project_id, user_id) VALUES (10, 1), (10, 2), (11, 1), (20, 2), (21, 2);
-             INSERT INTO tasks (id, project_id, creator_id, name) VALUES (1, 20, 2, 'their work'), (2, 11, 1, 'mine');",
+             INSERT INTO tasks (id, project_id, creator_id, name) VALUES (1, 20, 2, 'their work'), (2, 11, 1, 'mine');
+             INSERT INTO tasks (id, project_id, creator_id, name, parent_id) VALUES (3, 20, 2, 'legacy subtask of mine', 2);",
         )
         .execute(&st.db.pool)
         .await
@@ -447,11 +448,12 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(rows, vec![(20, None), (21, Some(20))]);
-        let tasks: Vec<(i64,)> = sqlx::query_as("SELECT id FROM tasks ORDER BY id")
+        let tasks: Vec<(i64, Option<i64>)> = sqlx::query_as("SELECT id, parent_id FROM tasks ORDER BY id")
             .fetch_all(&st.db.pool)
             .await
             .unwrap();
-        assert_eq!(tasks, vec![(1,)]);
+        // Their subtask of a deleted task survives, detached.
+        assert_eq!(tasks, vec![(1, None), (3, None)]);
     }
 
     #[tokio::test]

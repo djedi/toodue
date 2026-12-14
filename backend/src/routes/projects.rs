@@ -26,6 +26,27 @@ pub async fn require_member(db: &AnyPool, user_id: i64, project_id: i64) -> ApiR
     row.map(|_| ()).ok_or_else(ApiError::forbidden)
 }
 
+/// Deletes attachment files in the background, skipping any a surviving row still references
+/// (a task can move out of something being deleted while the delete runs).
+pub fn spawn_unlink_unreferenced(pool: AnyPool, dir: std::path::PathBuf, names: Vec<String>) {
+    tokio::spawn(async move {
+        for name in names {
+            let still_used: Result<Option<(i64,)>, _> = sqlx::query_as(&*crate::db::sql(
+                "SELECT 1 FROM attachments WHERE stored_name = ?",
+            ))
+            .bind(&name)
+            .fetch_optional(&pool)
+            .await;
+            if !matches!(still_used, Ok(None)) {
+                continue;
+            }
+            if let Err(e) = tokio::fs::remove_file(dir.join(&name)).await {
+                tracing::warn!("remove attachment file {name}: {e}");
+            }
+        }
+    });
+}
+
 pub async fn require_valid_parent(db: &AnyPool, user_id: i64, parent_id: i64) -> ApiResult<()> {
     require_member(db, user_id, parent_id).await?;
     let row: Option<(i64,)> = sqlx::query_as(&*crate::db::sql(
@@ -421,6 +442,14 @@ pub async fn remove(
         .execute(&mut *tx)
         .await?;
     }
+    // Older data can hold a subtask outside the deleted projects under a task inside them; it
+    // must not go down with its parent through the task cascade.
+    sqlx::query(&format!(
+        "UPDATE tasks SET parent_id = NULL WHERE project_id NOT IN ({doomed}) \
+         AND parent_id IN (SELECT id FROM tasks WHERE project_id IN ({doomed}))"
+    ))
+    .execute(&mut *tx)
+    .await?;
     sqlx::query(&*crate::db::sql("DELETE FROM projects WHERE id = ?"))
         .bind(id)
         .execute(&mut *tx)
@@ -445,25 +474,7 @@ pub async fn remove(
     if !files.is_empty() {
         let dir = st.data_dir.join("attachments");
         let names: Vec<String> = files.into_iter().map(|r| r.0).collect();
-        let pool = st.db.pool.clone();
-        tokio::spawn(async move {
-            for name in names {
-                // A task moved out of the project while it was being deleted keeps its
-                // attachment row; leave any file that is still referenced.
-                let still_used: Result<Option<(i64,)>, _> = sqlx::query_as(&*crate::db::sql(
-                    "SELECT 1 FROM attachments WHERE stored_name = ?",
-                ))
-                .bind(&name)
-                .fetch_optional(&pool)
-                .await;
-                if !matches!(still_used, Ok(None)) {
-                    continue;
-                }
-                if let Err(e) = tokio::fs::remove_file(dir.join(&name)).await {
-                    tracing::warn!("remove attachment file {name}: {e}");
-                }
-            }
-        });
+        spawn_unlink_unreferenced(st.db.pool.clone(), dir, names);
     }
     let mut recipients_by_project: HashMap<i64, Vec<i64>> = HashMap::new();
     for (pid, uid) in member_rows {

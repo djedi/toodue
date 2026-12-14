@@ -906,14 +906,38 @@ pub async fn update(
     // of its subtasks wait, and require access to every project it touches: older data can
     // hold subtasks in other projects, which must not be pulled somewhere the mover can see.
     let mut subtree: Vec<i64> = Vec::new();
+    let mut source_projects: Vec<i64> = Vec::new();
     if moved_from.is_some() {
-        let lock = if st.db.kind == crate::db::DbKind::Postgres { " FOR UPDATE" } else { "" };
-        let rows: Vec<(i64, i64)> = sqlx::query_as(&*crate::db::sql(&format!(
-            "{DESCENDANTS} SELECT t.id, t.project_id FROM tasks t WHERE t.id IN (SELECT id FROM d){lock}"
-        )))
-        .bind(id)
-        .fetch_all(&mut *tx)
-        .await?;
+        let read = |lock: &'static str| {
+            format!("{DESCENDANTS} SELECT t.id, t.project_id FROM tasks t WHERE t.id IN (SELECT id FROM d) ORDER BY t.id{lock}")
+        };
+        let mut rows: Vec<(i64, i64)> = sqlx::query_as(&*crate::db::sql(&read("")))
+            .bind(id)
+            .fetch_all(&mut *tx)
+            .await?;
+        if st.db.kind == crate::db::DbKind::Postgres {
+            // Lock what we found, then re-read in a fresh statement: a concurrent move of a
+            // subtask may have committed while we waited. Repeat until the tree is stable.
+            loop {
+                if !rows.is_empty() {
+                    let ids: Vec<String> = rows.iter().map(|(t, _)| t.to_string()).collect();
+                    sqlx::query(&format!(
+                        "SELECT id FROM tasks WHERE id IN ({}) FOR UPDATE",
+                        ids.join(",")
+                    ))
+                    .fetch_all(&mut *tx)
+                    .await?;
+                }
+                let again: Vec<(i64, i64)> = sqlx::query_as(&*crate::db::sql(&read("")))
+                    .bind(id)
+                    .fetch_all(&mut *tx)
+                    .await?;
+                if again == rows {
+                    break;
+                }
+                rows = again;
+            }
+        }
         let mut projects: Vec<i64> = rows.iter().map(|(_, pid)| *pid).collect();
         projects.sort_unstable();
         projects.dedup();
@@ -928,6 +952,7 @@ pub async fn update(
             if ok.is_none() {
                 return Err(ApiError::forbidden());
             }
+            source_projects.push(pid);
         }
         subtree = rows.into_iter().map(|(tid, _)| tid).collect();
     }
@@ -1109,6 +1134,10 @@ pub async fn update(
         // refetch on both sides is simpler than diffing them.
         let mut recipients = project_recipients(&st.db.pool, old_pid).await;
         recipients.extend(project_recipients(&st.db.pool, task.project_id).await);
+        // Older data can have subtasks in other projects; their members see them leave too.
+        for pid in &source_projects {
+            recipients.extend(project_recipients(&st.db.pool, *pid).await);
+        }
         recipients.sort_unstable();
         recipients.dedup();
         st.hub.publish(recipients, "tasks.refresh", json!({}));
