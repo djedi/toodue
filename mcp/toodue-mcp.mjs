@@ -70,7 +70,14 @@ process.stdin.on('data', (chunk) => {
     const line = buffer.slice(0, idx).trim();
     buffer = buffer.slice(idx + 1);
     if (!line) continue;
-    handle(JSON.parse(line)).catch((e) => error(null, -32603, e.message));
+    let msg;
+    try {
+      msg = JSON.parse(line);
+    } catch {
+      error(null, -32700, 'Parse error');
+      continue;
+    }
+    handle(msg).catch((e) => error(msg?.id ?? null, -32603, e.message));
   }
 });
 async function handle(msg) {

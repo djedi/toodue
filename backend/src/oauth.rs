@@ -7,6 +7,7 @@
 //! The consent screen itself lives in the SPA at `/connect`.
 
 use std::collections::HashMap;
+use std::net::IpAddr;
 
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
@@ -81,6 +82,55 @@ pub fn resource_metadata_url(headers: &HeaderMap) -> String {
 
 fn is_loopback_host(host: &str) -> bool {
     matches!(host, "localhost" | "127.0.0.1" | "[::1]" | "::1")
+}
+
+fn valid_client_uri(uri: &str) -> bool {
+    Url::parse(uri).is_ok_and(|u| u.scheme() == "https" && u.host_str().is_some())
+}
+
+fn is_disallowed_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                // Carrier-grade NAT (100.64.0.0/10)
+                || (a == 100 && (64..=127).contains(&b))
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_disallowed_ip(IpAddr::V4(v4));
+            }
+            let seg0 = v6.segments()[0];
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                // Unique local (fc00::/7) and link-local (fe80::/10)
+                || (seg0 & 0xfe00) == 0xfc00
+                || (seg0 & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+fn is_disallowed_host(host: &str) -> bool {
+    let lower = host.trim_end_matches('.').to_ascii_lowercase();
+    if lower.is_empty()
+        || lower == "localhost"
+        || lower.ends_with(".localhost")
+        || lower.ends_with(".local")
+        || lower.ends_with(".internal")
+    {
+        return true;
+    }
+    if let Ok(ip) = lower.trim_matches(['[', ']']).parse::<IpAddr>() {
+        return is_disallowed_ip(ip);
+    }
+    false
 }
 
 /// Normalizes a space-separated scope string to known scopes in canonical order.
@@ -240,7 +290,7 @@ pub async fn register(
             "client metadata is reserved",
         ));
     }
-    let client_uri = b.client_uri.filter(|u| u.starts_with("https://"));
+    let client_uri = b.client_uri.filter(|u| valid_client_uri(u));
     let client_id = format!("tdc_{}", &random_token()[..32]);
     sqlx::query(&*crate::db::sql(
         "INSERT INTO oauth_clients (id, name, client_uri, redirect_uris) VALUES (?, ?, ?, ?)",
@@ -331,19 +381,48 @@ async fn fetch_metadata_document(st: &AppState, client_id: &str) -> Result<Clien
     if url.scheme() != "https" || url.path() == "/" || url.fragment().is_some() {
         return Err("client_id URL must be https with a path".into());
     }
-    let res = st
-        .http
-        .get(url)
+    let Some(host) = url.host_str() else {
+        return Err("client_id URL must have a host".into());
+    };
+    if is_disallowed_host(host) {
+        return Err("client_id URL host is not allowed".into());
+    }
+    let port = url.port_or_known_default().unwrap_or(443);
+    let addrs = tokio::net::lookup_host((host, port))
+        .await
+        .map_err(|_| "could not resolve client metadata host".to_string())?;
+    let mut resolved = false;
+    for addr in addrs {
+        resolved = true;
+        if is_disallowed_ip(addr.ip()) {
+            return Err("client_id URL resolves to a disallowed address".into());
+        }
+    }
+    if !resolved {
+        return Err("could not resolve client metadata host".into());
+    }
+    // Never follow redirects when fetching attacker-controlled client_id URLs.
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(std::time::Duration::from_secs(5))
         .timeout(std::time::Duration::from_secs(5))
+        .build()
+        .map_err(|_| "could not build HTTP client".to_string())?;
+    let mut res = client
+        .get(url)
         .send()
         .await
         .map_err(|e| format!("could not fetch client metadata: {e}"))?;
     if !res.status().is_success() {
         return Err(format!("client metadata returned {}", res.status()));
     }
-    let bytes = res.bytes().await.map_err(|e| e.to_string())?;
-    if bytes.len() > 16 * 1024 {
-        return Err("client metadata document is too large".into());
+    const MAX_DOC_BYTES: usize = 16 * 1024;
+    let mut bytes = Vec::new();
+    while let Some(chunk) = res.chunk().await.map_err(|e| e.to_string())? {
+        if bytes.len().saturating_add(chunk.len()) > MAX_DOC_BYTES {
+            return Err("client metadata document is too large".into());
+        }
+        bytes.extend_from_slice(&chunk);
     }
     let doc: Value = serde_json::from_slice(&bytes).map_err(|_| "client metadata is not JSON")?;
     if doc["client_id"].as_str() != Some(client_id) {
@@ -368,7 +447,7 @@ async fn fetch_metadata_document(st: &AppState, client_id: &str) -> Result<Clien
     }
     let client_uri = doc["client_uri"]
         .as_str()
-        .filter(|u| u.starts_with("https://"))
+        .filter(|u| valid_client_uri(u))
         .map(String::from);
     let uris_json = serde_json::to_string(&redirect_uris).unwrap_or_default();
     sqlx::query(&*crate::db::sql(
@@ -856,17 +935,17 @@ pub async fn token(
             let token_hash = hash_token(refresh);
             let invalid =
                 || OAuthError::bad("invalid_grant", "refresh token is invalid or expired");
-            let grant: Option<i64> = sqlx::query_scalar(&*crate::db::sql(
+            let grant: Option<(i64, String)> = sqlx::query_as(&*crate::db::sql(
                 "UPDATE oauth_grants SET scope = scope WHERE id = \
                  (SELECT grant_id FROM oauth_tokens WHERE token_hash = ? AND kind = 'refresh') \
-                 AND client_id = ? RETURNING id",
+                 AND client_id = ? RETURNING id, scope",
             ))
             .bind(&token_hash)
             .bind(client_id)
             .fetch_optional(&mut *tx)
             .await?;
-            let grant_id = grant.ok_or_else(invalid)?;
-            let scope: String = sqlx::query_scalar(&*crate::db::sql(
+            let (grant_id, grant_scope) = grant.ok_or_else(invalid)?;
+            let token_scope: String = sqlx::query_scalar(&*crate::db::sql(
                 "DELETE FROM oauth_tokens WHERE token_hash = ? AND grant_id = ? \
                  AND kind = 'refresh' AND expires_at > ? RETURNING scope",
             ))
@@ -876,16 +955,24 @@ pub async fn token(
             .fetch_optional(&mut *tx)
             .await?
             .ok_or_else(invalid)?;
+            // Clamp to the grant's current scopes in case the user narrowed permissions.
+            let allowed_grant = parse_scope(&grant_scope);
+            let current: Vec<&'static str> = parse_scope(&token_scope)
+                .into_iter()
+                .filter(|s| allowed_grant.contains(s))
+                .collect();
+            if current.is_empty() {
+                return Err(invalid());
+            }
             let scope = match get("scope") {
                 Some(s) => {
-                    let current = parse_scope(&scope);
                     let wanted = parse_scope(s);
                     if wanted.is_empty() || !wanted.iter().all(|w| current.contains(w)) {
                         return Err(OAuthError::bad("invalid_scope", "scope exceeds the grant"));
                     }
                     wanted.join(" ")
                 }
-                None => scope,
+                None => current.join(" "),
             };
             issue_tokens(&mut tx, grant_id, &scope).await?
         }
@@ -933,8 +1020,8 @@ pub async fn access_from_token(st: &AppState, token: &str) -> ApiResult<Option<O
     if token.starts_with(sowahabit::ACCESS_PREFIX) {
         return sowahabit::access_from_token(st, token).await;
     }
-    let row: Option<(i64, String, String, i64, String)> = sqlx::query_as(&*crate::db::sql(
-        "SELECT u.id, u.email, u.name, g.id, t.scope FROM oauth_tokens t \
+    let row: Option<(i64, String, String, i64, String, String)> = sqlx::query_as(&*crate::db::sql(
+        "SELECT u.id, u.email, u.name, g.id, t.scope, g.scope FROM oauth_tokens t \
          JOIN oauth_grants g ON g.id = t.grant_id JOIN users u ON u.id = g.user_id \
          WHERE t.token_hash = ? AND t.kind = 'access' AND t.expires_at > ?",
     ))
@@ -942,13 +1029,21 @@ pub async fn access_from_token(st: &AppState, token: &str) -> ApiResult<Option<O
     .bind(now_iso())
     .fetch_optional(&st.db.pool)
     .await?;
-    let Some((id, email, name, grant_id, scope)) = row else {
+    let Some((id, email, name, grant_id, token_scope, grant_scope)) = row else {
         return Ok(None);
     };
+    let allowed_grant = parse_scope(&grant_scope);
+    let scopes: Vec<&'static str> = parse_scope(&token_scope)
+        .into_iter()
+        .filter(|s| allowed_grant.contains(s))
+        .collect();
+    if scopes.is_empty() {
+        return Ok(None);
+    }
     mark_grant_used(st, grant_id).await?;
     Ok(Some(OAuthAccess {
         user: User { id, email, name },
-        scopes: parse_scope(&scope),
+        scopes,
     }))
 }
 
@@ -1103,6 +1198,25 @@ mod tests {
             ),
             "https://a.example/cb?x=1&code=abc&state=s+t"
         );
+    }
+
+    #[test]
+    fn client_uri_and_metadata_host_rules() {
+        assert!(valid_client_uri("https://example.com"));
+        assert!(valid_client_uri("https://example.com/app"));
+        assert!(!valid_client_uri("https://"));
+        assert!(!valid_client_uri("http://example.com"));
+        assert!(!valid_client_uri("javascript:alert(1)"));
+
+        assert!(is_disallowed_host("localhost"));
+        assert!(is_disallowed_host("foo.localhost"));
+        assert!(is_disallowed_host("127.0.0.1"));
+        assert!(is_disallowed_host("169.254.169.254"));
+        assert!(is_disallowed_host("10.0.0.1"));
+        assert!(is_disallowed_host("192.168.1.4"));
+        assert!(is_disallowed_host("[::1]"));
+        assert!(is_disallowed_host("metadata.internal"));
+        assert!(!is_disallowed_host("claude.ai"));
     }
 }
 

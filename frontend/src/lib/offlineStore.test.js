@@ -4,7 +4,9 @@ import {
   createMemoryStorage,
   loadSnapshot,
   saveSnapshot,
+  createOfflineProject,
   createOfflineTask,
+  queueProjectCreate,
   queueTaskCreate,
   queueTaskPatch,
   queueTaskDelete,
@@ -133,5 +135,43 @@ test('replay stops and preserves queue when a request fails', async () => {
 
   assert.deepEqual(JSON.parse(storage.getItem('toodue.offline.queue.v1')), [
     { type: 'task.patch', id: 10, body: { completed: true } }
+  ]);
+});
+
+test('partial replay persists resolved server ids onto remaining queued operations', async () => {
+  const storage = createMemoryStorage();
+  const project = createOfflineProject(
+    { name: 'Trip', color: 'sky', parent_id: 5 },
+    { userId: 7, now: '2026-07-03T12:00:00.000Z', tempId: -10 }
+  );
+  queueProjectCreate(project, storage);
+  const task = createOfflineTask(
+    { project_id: -10, name: 'Pack passport' },
+    { userId: 7, now: '2026-07-03T12:00:00.000Z', tempId: -11 }
+  );
+  queueTaskCreate(task, storage);
+
+  let attempt = 0;
+  await assert.rejects(
+    replayQueuedOperations(
+      {
+        request: async (method, path, body) => {
+          attempt += 1;
+          if (attempt === 1) {
+            assert.equal(method, 'POST');
+            assert.equal(path, '/projects');
+            assert.deepEqual(body, { name: 'Trip', color: 'sky', parent_id: 5 });
+            return { id: 42, ...body };
+          }
+          throw new Error('dropped connection');
+        }
+      },
+      storage
+    ),
+    /dropped connection/
+  );
+
+  assert.deepEqual(JSON.parse(storage.getItem('toodue.offline.queue.v1')), [
+    { type: 'task.create', tempId: -11, body: { project_id: 42, name: 'Pack passport' } }
   ]);
 });

@@ -72,6 +72,9 @@
   onclick={(e) => e.target === e.currentTarget && onclose()}
 >
   <div
+    role="dialog"
+    aria-modal="true"
+    aria-labelledby="date-picker-title"
     class="flex max-h-[88vh] w-full flex-col overflow-hidden rounded-t-2xl bg-white shadow-xl sm:max-h-[80vh] sm:max-w-sm sm:rounded-2xl dark:bg-zinc-900"
     style="padding-bottom: env(safe-area-inset-bottom)"
   >
@@ -84,7 +87,7 @@
       >
         <X size={17} />
       </button>
-      <h2 class="text-base font-semibold">{title}</h2>
+      <h2 id="date-picker-title" class="text-base font-semibold">{title}</h2>
       <button
         aria-label="Confirm"
         onclick={confirm}
@@ -99,6 +102,12 @@
         bind:value={typed}
         placeholder="Type a date"
         autocomplete="off"
+        onkeydown={(e) => {
+          if (e.key === 'Enter' && suggestion) {
+            e.preventDefault();
+            apply(suggestion);
+          }
+        }}
         class="w-full rounded-lg bg-zinc-100 px-3 py-2 text-sm outline-none placeholder:text-zinc-400 focus:ring-2 focus:ring-brand-500 dark:bg-zinc-800"
       />
     </div>

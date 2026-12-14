@@ -109,7 +109,13 @@ function markOffline() {
 
 function markOnline() {
   data.offline = false;
-  syncOfflineQueue().catch(() => {});
+  if (!data.user) return;
+  if (hasQueuedOperations()) {
+    syncOfflineQueue().catch(() => {});
+  } else {
+    refresh().catch(() => {});
+    if (!es) connectSSE();
+  }
 }
 
 function mutationOffline(err) {
@@ -395,18 +401,29 @@ function handleEvent({ type, data: d }) {
 }
 
 function dropProjectLocally(id) {
-  data.projects = data.projects.filter((p) => p.id !== id);
+  const dropped = new Set([id]);
+  let grew = true;
+  while (grew) {
+    grew = false;
+    for (const p of data.projects) {
+      if (!dropped.has(p.id) && p.parent_id != null && dropped.has(p.parent_id)) {
+        dropped.add(p.id);
+        grew = true;
+      }
+    }
+  }
+  data.projects = data.projects.filter((p) => !dropped.has(p.id));
   // Pending edits on the project's tasks must not bring them back.
-  for (const t of data.tasks) if (t.project_id === id) deletedTaskIds.add(t.id);
+  for (const t of data.tasks) if (dropped.has(t.project_id)) deletedTaskIds.add(t.id);
   for (const [tid, e] of taskEdits) {
-    if (e.base.project_id === id) {
+    if (dropped.has(e.base.project_id)) {
       deletedTaskIds.add(tid);
       taskEdits.delete(tid);
     }
   }
-  unselect(data.tasks.filter((t) => t.project_id === id).map((t) => t.id));
-  data.tasks = data.tasks.filter((t) => t.project_id !== id);
-  if (ui.view === 'project' && ui.projectId === id) navigate('projects');
+  unselect(data.tasks.filter((t) => dropped.has(t.project_id)).map((t) => t.id));
+  data.tasks = data.tasks.filter((t) => !dropped.has(t.project_id));
+  if (ui.view === 'project' && dropped.has(ui.projectId)) navigate('projects');
 }
 
 /* ---------- selectors ---------- */
@@ -861,9 +878,7 @@ export async function deleteProject(id) {
     queueProjectDelete(id);
     offlineToast();
   }
-  data.projects = data.projects.filter((p) => p.id !== id);
-  data.tasks = data.tasks.filter((t) => t.project_id !== id);
-  if (ui.view === 'project' && ui.projectId === id) navigate('projects');
+  dropProjectLocally(id);
   saveCurrentSnapshot();
 }
 

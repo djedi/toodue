@@ -276,6 +276,9 @@
   onclick={(e) => e.target === e.currentTarget && close()}
 >
   <div
+    role="dialog"
+    aria-modal="true"
+    aria-label="Task details"
     class="flex w-full flex-col overflow-hidden bg-white sm:max-h-[85vh] sm:max-w-2xl sm:rounded-2xl sm:shadow-xl dark:bg-zinc-900"
   >
     {#if !detail}
@@ -394,8 +397,10 @@
           <div class={fieldLabel}>Project</div>
           <select
             value={task.project_id}
+            disabled={!!task.parent_id}
+            title={task.parent_id ? 'Sub-tasks stay in their parent task’s project' : undefined}
             onchange={(e) => save({ project_id: Number(e.target.value) })}
-            class="{fieldInput} mt-1 sm:w-64"
+            class="{fieldInput} mt-1 disabled:opacity-40 sm:w-64"
           >
             {#each data.projects as p (p.id)}
               <option value={p.id}>{p.is_inbox ? 'Inbox' : p.name}</option>

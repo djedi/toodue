@@ -80,13 +80,16 @@
   role="presentation"
   onclick={(e) => e.target === e.currentTarget && dismiss()}
 >
-  <form
-    onsubmit={submit}
+  <div
+    role="dialog"
+    aria-modal="true"
+    aria-labelledby="report-dialog-title"
     class="max-h-[90dvh] w-full overflow-y-auto overscroll-contain rounded-t-2xl bg-white p-5 shadow-xl sm:max-w-md sm:rounded-2xl dark:bg-zinc-900"
     style="padding-bottom: max(1.25rem, env(safe-area-inset-bottom))"
   >
+  <form onsubmit={submit}>
     <div class="flex items-center justify-between">
-      <h2 class="text-lg font-semibold">
+      <h2 id="report-dialog-title" class="text-lg font-semibold">
         {kind ? `Report ${noun[kind]}` : `Block ${userName}?`}
       </h2>
       <button type="button" aria-label="Close" onclick={dismiss} disabled={busy} class="p-1 text-zinc-400 hover:text-zinc-600">
@@ -144,4 +147,5 @@
       </button>
     </div>
   </form>
+  </div>
 </div>

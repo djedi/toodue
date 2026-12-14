@@ -44,12 +44,18 @@ async fn main() {
     let data_dir = PathBuf::from(std::env::var("DATA_DIR").unwrap_or_else(|_| "./data".into()));
     std::fs::create_dir_all(data_dir.join("attachments")).expect("create data dir");
 
+    let http = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .expect("build http client");
+
     let db = db::connect(&data_dir).await.expect("open database");
     let state = AppState {
         db,
         hub: events::Hub::new(),
         data_dir,
-        http: reqwest::Client::new(),
+        http,
         oauth_states: Arc::new(Mutex::new(std::collections::HashMap::new())),
         link_tokens: Arc::new(Mutex::new(std::collections::HashMap::new())),
         sowahabit_secret: oauth::SowahabitSecret::from_env(),
@@ -67,13 +73,14 @@ async fn main() {
         });
     }
 
-    // Expire stale OAuth requests, codes, and tokens.
+    // Expire stale sessions and OAuth requests, codes, and tokens.
     {
         let st = state.clone();
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(3600));
             loop {
                 interval.tick().await;
+                auth::cleanup_sessions(&st).await;
                 oauth::cleanup(&st).await;
             }
         });
@@ -121,7 +128,9 @@ async fn main() {
         )
         .route(
             "/projects/{id}",
-            axum::routing::patch(routes::projects::update).delete(routes::projects::remove),
+            get(routes::projects::detail)
+                .patch(routes::projects::update)
+                .delete(routes::projects::remove),
         )
         .route("/projects/reorder", post(routes::projects::reorder))
         .route("/projects/share-bulk", post(routes::projects::share_bulk))

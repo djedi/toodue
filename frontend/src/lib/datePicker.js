@@ -101,7 +101,8 @@ export function parseNatural(input, today = todayStr()) {
   }
 
   if (/^\d{4}-\d{2}-\d{2}$/.test(s)) {
-    return Number.isNaN(parseDateStr(s).getTime()) ? null : s;
+    const d = parseDateStr(s);
+    return Number.isNaN(d.getTime()) || toDateStr(d) !== s ? null : s;
   }
 
   // "7/20" or "7/20/2026".

@@ -121,8 +121,12 @@ export function queueTaskPatch(id, body, storage) {
       saveQueue(queue.filter((op) => op !== pendingCreate), storage);
       return;
     }
-    const { completed, ...createFields } = body;
+    const { completed, completed_on, ...createFields } = body;
     pendingCreate.body = { ...pendingCreate.body, ...createFields };
+    if (createFields.due_date === null) {
+      delete pendingCreate.body.due_time;
+      delete pendingCreate.body.repeat_rule;
+    }
   } else {
     queue.push({ type: 'task.patch', id, body });
   }
@@ -142,7 +146,10 @@ export function queueTaskDelete(id, storage) {
 
 export function queueProjectCreate(project, storage) {
   const queue = loadQueue(storage);
-  queue.push({ type: 'project.create', tempId: project.id, body: { name: project.name } });
+  const body = { name: project.name };
+  if (project.color) body.color = project.color;
+  if (project.parent_id != null) body.parent_id = project.parent_id;
+  queue.push({ type: 'project.create', tempId: project.id, body });
   saveQueue(queue, storage);
 }
 
@@ -166,7 +173,7 @@ export function createOfflineProject(fields, { userId, now = new Date().toISOStr
   return {
     id: tempId ?? nextTempId(),
     name: fields.name ?? '',
-    color: fields.color ?? '#dd4b33',
+    color: fields.color ?? 'slate',
     parent_id: fields.parent_id ?? null,
     owner_id: userId,
     is_inbox: 0,
@@ -177,39 +184,80 @@ export function createOfflineProject(fields, { userId, now = new Date().toISOStr
   };
 }
 
-async function replayOperation(op, client, idMap) {
-  const mapId = (id) => idMap.get(id) ?? id;
+function remapQueuedOp(op, idMap) {
+  const mapId = (id) => (id == null ? id : (idMap.get(id) ?? id));
   switch (op.type) {
+    case 'task.create':
+      return {
+        ...op,
+        body: {
+          ...op.body,
+          ...(op.body.project_id !== undefined ? { project_id: mapId(op.body.project_id) } : {}),
+          ...(op.body.parent_id !== undefined ? { parent_id: mapId(op.body.parent_id) } : {})
+        }
+      };
+    case 'task.patch':
+      return {
+        ...op,
+        id: mapId(op.id),
+        body: {
+          ...op.body,
+          ...(op.body?.project_id !== undefined ? { project_id: mapId(op.body.project_id) } : {})
+        }
+      };
+    case 'task.delete':
+      return { ...op, id: mapId(op.id) };
+    case 'project.create':
+      return {
+        ...op,
+        body: {
+          ...op.body,
+          ...(op.body?.parent_id !== undefined ? { parent_id: mapId(op.body.parent_id) } : {})
+        }
+      };
+    case 'project.patch':
+      return {
+        ...op,
+        id: mapId(op.id),
+        body: {
+          ...op.body,
+          ...(op.body?.parent_id !== undefined ? { parent_id: mapId(op.body.parent_id) } : {})
+        }
+      };
+    case 'project.delete':
+      return { ...op, id: mapId(op.id) };
+    default:
+      return op;
+  }
+}
+
+async function replayOperation(op, client, idMap) {
+  const mapped = remapQueuedOp(op, idMap);
+  switch (mapped.type) {
     case 'task.create': {
-      const body = { ...op.body };
-      if (body.project_id !== undefined) body.project_id = mapId(body.project_id);
-      if (body.parent_id !== undefined) body.parent_id = mapId(body.parent_id);
-      const created = await client.request('POST', '/tasks', body);
-      if (op.tempId !== undefined) idMap.set(op.tempId, created?.id);
+      const created = await client.request('POST', '/tasks', mapped.body);
+      if (mapped.tempId !== undefined && created?.id !== undefined) idMap.set(mapped.tempId, created.id);
       return;
     }
     case 'task.patch':
-      await client.request('PATCH', `/tasks/${mapId(op.id)}`, op.body);
+      await client.request('PATCH', `/tasks/${mapped.id}`, mapped.body);
       return;
     case 'task.delete':
-      await client.request('DELETE', `/tasks/${mapId(op.id)}`);
+      await client.request('DELETE', `/tasks/${mapped.id}`);
       return;
     case 'project.create': {
-      const created = await client.request('POST', '/projects', op.body);
-      if (op.tempId !== undefined) idMap.set(op.tempId, created?.id);
+      const created = await client.request('POST', '/projects', mapped.body);
+      if (mapped.tempId !== undefined && created?.id !== undefined) idMap.set(mapped.tempId, created.id);
       return;
     }
     case 'project.patch':
-      await client.request('PATCH', `/projects/${mapId(op.id)}`, {
-        ...op.body,
-        parent_id: op.body?.parent_id == null ? op.body?.parent_id : mapId(op.body.parent_id)
-      });
+      await client.request('PATCH', `/projects/${mapped.id}`, mapped.body);
       return;
     case 'project.delete':
-      await client.request('DELETE', `/projects/${mapId(op.id)}`);
+      await client.request('DELETE', `/projects/${mapped.id}`);
       return;
     default:
-      throw new Error(`Unknown offline operation: ${op.type}`);
+      throw new Error(`Unknown offline operation: ${mapped.type}`);
   }
 }
 
@@ -222,7 +270,9 @@ export async function replayQueuedOperations(client, storage) {
   for (const op of queue) {
     await replayOperation(op, client, idMap);
     replayed += 1;
-    saveQueue(queue.slice(replayed), storage);
+    // Persist remaining operations with resolved server IDs so a mid-replay failure
+    // doesn't leave dangling negative temp IDs in localStorage.
+    saveQueue(queue.slice(replayed).map((item) => remapQueuedOp(item, idMap)), storage);
   }
   saveQueue([], storage);
   await client.refresh?.();

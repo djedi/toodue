@@ -26,6 +26,20 @@ pub async fn require_member(db: &AnyPool, user_id: i64, project_id: i64) -> ApiR
     row.map(|_| ()).ok_or_else(ApiError::forbidden)
 }
 
+pub async fn require_valid_parent(db: &AnyPool, user_id: i64, parent_id: i64) -> ApiResult<()> {
+    require_member(db, user_id, parent_id).await?;
+    let row: Option<(i64,)> = sqlx::query_as(&*crate::db::sql(
+        "SELECT is_inbox FROM projects WHERE id = ?",
+    ))
+    .bind(parent_id)
+    .fetch_optional(db)
+    .await?;
+    if row.ok_or_else(ApiError::not_found)?.0 != 0 {
+        return Err(ApiError::bad_request("projects cannot be nested under the inbox"));
+    }
+    Ok(())
+}
+
 async fn members_of(db: &AnyPool, project_id: i64) -> ApiResult<Vec<Member>> {
     Ok(sqlx::query_as::<_, Member>(&*crate::db::sql(
         "SELECT u.id, u.name, u.email, m.role, m.project_id FROM project_members m \
@@ -47,6 +61,15 @@ pub async fn project_json(db: &AnyPool, project_id: i64) -> ApiResult<Value> {
     let mut v = serde_json::to_value(&project).unwrap();
     v["members"] = serde_json::to_value(&members).unwrap();
     Ok(v)
+}
+
+pub async fn detail(
+    State(st): State<AppState>,
+    AuthUser(user): AuthUser,
+    Path(id): Path<i64>,
+) -> ApiResult<Json<Value>> {
+    require_member(&st.db.pool, user.id, id).await?;
+    Ok(Json(project_json(&st.db.pool, id).await?))
 }
 
 pub async fn list(State(st): State<AppState>, AuthUser(user): AuthUser) -> ApiResult<Json<Value>> {
@@ -89,7 +112,7 @@ pub async fn create(
         return Err(ApiError::bad_request("project name is required"));
     }
     if let Some(parent_id) = b.parent_id {
-        require_member(&st.db.pool, user.id, parent_id).await?;
+        require_valid_parent(&st.db.pool, user.id, parent_id).await?;
     }
     let color = b.color.unwrap_or_else(|| "slate".into());
     let (id,): (i64,) = sqlx::query_as(&*crate::db::sql(
@@ -137,6 +160,9 @@ pub async fn update(
         .fetch_optional(&st.db.pool)
         .await?
         .ok_or_else(ApiError::not_found)?;
+    if current.is_inbox != 0 {
+        return Err(ApiError::bad_request("the inbox cannot be modified"));
+    }
 
     let new_name = if let Some(name) = &b.name {
         let name = name.trim();
@@ -153,7 +179,7 @@ pub async fn update(
             if *pid == id {
                 return Err(ApiError::bad_request("a project cannot be its own parent"));
             }
-            require_member(&st.db.pool, user.id, *pid).await?;
+            require_valid_parent(&st.db.pool, user.id, *pid).await?;
             if is_descendant(&st.db.pool, id, *pid).await? {
                 return Err(ApiError::bad_request(
                     "that would create a loop of nested projects",
@@ -245,7 +271,7 @@ pub async fn reorder(
             if p == item.id {
                 return Err(ApiError::bad_request("a project cannot be its own parent"));
             }
-            require_member(&st.db.pool, user.id, p).await?;
+            require_valid_parent(&st.db.pool, user.id, p).await?;
         }
     }
 
@@ -263,9 +289,9 @@ pub async fn reorder(
             }
             cur = match proposed.get(&p) {
                 Some(v) => *v,
-                None => sqlx::query_as::<_, (Option<i64>,)>(
+                None => sqlx::query_as::<_, (Option<i64>,)>(&*crate::db::sql(
                     "SELECT parent_id FROM projects WHERE id = ?",
-                )
+                ))
                 .bind(p)
                 .fetch_optional(&st.db.pool)
                 .await?
@@ -315,13 +341,55 @@ pub async fn remove(
     if is_inbox != 0 {
         return Err(ApiError::bad_request("the inbox cannot be deleted"));
     }
-    let recipients = project_recipients(&st.db.pool, id).await;
+    let mut tx = st.db.pool.begin().await?;
+    let cte = "WITH RECURSIVE sub(id) AS ( \
+        SELECT id FROM projects WHERE id = ? \
+        UNION ALL \
+        SELECT p.id FROM projects p JOIN sub ON p.parent_id = sub.id)";
+    let deleted_projects: Vec<(i64,)> =
+        sqlx::query_as(&*crate::db::sql(&format!("{cte} SELECT id FROM sub")))
+            .bind(id)
+            .fetch_all(&mut *tx)
+            .await?;
+    let member_rows: Vec<(i64, i64)> = sqlx::query_as(&*crate::db::sql(&format!(
+        "{cte} SELECT m.project_id, m.user_id FROM project_members m JOIN sub ON sub.id = m.project_id"
+    )))
+    .bind(id)
+    .fetch_all(&mut *tx)
+    .await?;
+    let files: Vec<(String,)> = sqlx::query_as(&*crate::db::sql(&format!(
+        "{cte} SELECT a.stored_name FROM attachments a JOIN tasks t ON t.id = a.task_id JOIN sub ON sub.id = t.project_id"
+    )))
+    .bind(id)
+    .fetch_all(&mut *tx)
+    .await?;
     sqlx::query(&*crate::db::sql("DELETE FROM projects WHERE id = ?"))
         .bind(id)
-        .execute(&st.db.pool)
+        .execute(&mut *tx)
         .await?;
-    st.hub
-        .publish(recipients, "project.remove", json!({ "id": id }));
+    tx.commit().await?;
+
+    if !files.is_empty() {
+        let dir = st.data_dir.join("attachments");
+        let names: Vec<String> = files.into_iter().map(|r| r.0).collect();
+        tokio::spawn(async move {
+            for name in names {
+                if let Err(e) = tokio::fs::remove_file(dir.join(&name)).await {
+                    tracing::warn!("remove attachment file {name}: {e}");
+                }
+            }
+        });
+    }
+    let mut recipients_by_project: HashMap<i64, Vec<i64>> = HashMap::new();
+    for (pid, uid) in member_rows {
+        recipients_by_project.entry(pid).or_default().push(uid);
+    }
+    for (pid,) in deleted_projects {
+        if let Some(recipients) = recipients_by_project.remove(&pid) {
+            st.hub
+                .publish(recipients, "project.remove", json!({ "id": pid }));
+        }
+    }
     crate::gcal::spawn_orphan_cleanup(&st);
     Ok(Json(json!({ "ok": true })))
 }

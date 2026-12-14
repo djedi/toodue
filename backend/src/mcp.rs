@@ -122,7 +122,19 @@ pub async fn handle_post(
                 .into_response()
         }
     };
+    const MAX_BATCH_SIZE: usize = 50;
     let replies = match msg {
+        Value::Array(batch) if batch.len() > MAX_BATCH_SIZE => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(rpc_error(
+                    Value::Null,
+                    -32600,
+                    "batch request exceeds maximum size",
+                )),
+            )
+                .into_response();
+        }
         Value::Array(batch) if !batch.is_empty() => {
             let mut out = Vec::new();
             for m in batch {

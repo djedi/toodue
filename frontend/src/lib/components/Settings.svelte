@@ -118,8 +118,12 @@
 
   async function copyNewApiKey() {
     if (!newApiKey) return;
-    await navigator.clipboard.writeText(newApiKey);
-    toast('API key copied');
+    try {
+      await navigator.clipboard.writeText(newApiKey);
+      toast('API key copied');
+    } catch {
+      toast('Could not copy to clipboard — copy the key manually');
+    }
   }
 
   async function disconnectGoogle() {
@@ -229,11 +233,14 @@
   onclick={(e) => e.target === e.currentTarget && close()}
 >
   <div
+    role="dialog"
+    aria-modal="true"
+    aria-labelledby="settings-title"
     class="max-h-[92dvh] w-full overflow-y-auto rounded-t-2xl bg-white p-5 shadow-xl sm:max-w-md sm:rounded-2xl dark:bg-zinc-900"
     style="padding-bottom: max(1.25rem, env(safe-area-inset-bottom))"
   >
     <div class="flex items-center justify-between">
-      <h2 class="text-lg font-semibold">Settings</h2>
+      <h2 id="settings-title" class="text-lg font-semibold">Settings</h2>
       <button aria-label="Close" onclick={close} class="p-1 text-zinc-400 hover:text-zinc-600">
         <X size={18} />
       </button>
