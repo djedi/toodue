@@ -48,6 +48,21 @@ export function saveQueue(queue, storage) {
   storageOrDefault(storage).setItem(QUEUE_KEY, JSON.stringify(queue));
 }
 
+let seqCounter = 0;
+function newSeq() {
+  seqCounter += 1;
+  return `${Date.now().toString(36)}-${seqCounter}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function push(queue, op) {
+  queue.push({ ...op, seq: newSeq() });
+}
+
+// A create that replay has already sent can't absorb later edits; those must queue separately.
+function pendingCreate(queue, type, id) {
+  return queue.find((op) => op.type === type && op.tempId === id && !op.inFlight);
+}
+
 export function hasQueuedOperations(storage) {
   return loadQueue(storage).length > 0;
 }
@@ -109,39 +124,38 @@ function taskCreateBody(task) {
 
 export function queueTaskCreate(task, storage) {
   const queue = loadQueue(storage);
-  queue.push({ type: 'task.create', tempId: task.id, body: taskCreateBody(task) });
+  push(queue, { type: 'task.create', tempId: task.id, body: taskCreateBody(task) });
   saveQueue(queue, storage);
 }
 
 export function queueTaskPatch(id, body, storage) {
   const queue = loadQueue(storage);
-  const pendingCreate = queue.find((op) => op.type === 'task.create' && op.tempId === id);
-  if (pendingCreate) {
+  const create = pendingCreate(queue, 'task.create', id);
+  if (create) {
     if (body.completed === true) {
-      saveQueue(queue.filter((op) => op !== pendingCreate), storage);
+      saveQueue(dropTaskOps(queue, new Set([id])), storage);
       return;
     }
     const { completed, completed_on, ...createFields } = body;
-    pendingCreate.body = { ...pendingCreate.body, ...createFields };
+    create.body = { ...create.body, ...createFields };
     if (createFields.due_date === null) {
-      delete pendingCreate.body.due_time;
-      delete pendingCreate.body.repeat_rule;
+      delete create.body.due_time;
+      delete create.body.repeat_rule;
     }
   } else {
-    queue.push({ type: 'task.patch', id, body });
+    push(queue, { type: 'task.patch', id, body });
   }
   saveQueue(queue, storage);
 }
 
 export function queueTaskDelete(id, storage) {
   const queue = loadQueue(storage);
-  const createIndex = queue.findIndex((op) => op.type === 'task.create' && op.tempId === id);
-  if (createIndex >= 0) {
-    queue.splice(createIndex, 1);
+  if (pendingCreate(queue, 'task.create', id)) {
+    saveQueue(dropTaskOps(queue, new Set([id])), storage);
   } else {
-    queue.push({ type: 'task.delete', id });
+    push(queue, { type: 'task.delete', id });
+    saveQueue(queue, storage);
   }
-  saveQueue(queue, storage);
 }
 
 export function queueProjectCreate(project, storage) {
@@ -149,24 +163,70 @@ export function queueProjectCreate(project, storage) {
   const body = { name: project.name };
   if (project.color) body.color = project.color;
   if (project.parent_id != null) body.parent_id = project.parent_id;
-  queue.push({ type: 'project.create', tempId: project.id, body });
+  push(queue, { type: 'project.create', tempId: project.id, body });
   saveQueue(queue, storage);
 }
 
 export function queueProjectPatch(id, body, storage) {
   const queue = loadQueue(storage);
-  const pendingCreate = queue.find((op) => op.type === 'project.create' && op.tempId === id);
-  if (pendingCreate) pendingCreate.body = { ...pendingCreate.body, ...body };
-  else queue.push({ type: 'project.patch', id, body });
+  const create = pendingCreate(queue, 'project.create', id);
+  if (create) create.body = { ...create.body, ...body };
+  else push(queue, { type: 'project.patch', id, body });
   saveQueue(queue, storage);
 }
 
 export function queueProjectDelete(id, storage) {
   const queue = loadQueue(storage);
-  const createIndex = queue.findIndex((op) => op.type === 'project.create' && op.tempId === id);
-  if (createIndex >= 0) queue.splice(createIndex, 1);
-  else queue.push({ type: 'project.delete', id });
-  saveQueue(queue, storage);
+  if (pendingCreate(queue, 'project.create', id)) {
+    saveQueue(dropUnsyncedProject(queue, id), storage);
+  } else {
+    push(queue, { type: 'project.delete', id });
+    saveQueue(queue, storage);
+  }
+}
+
+// Drops every queued operation on the given unsynced tasks and their unsynced subtasks.
+function dropTaskOps(queue, taskIds) {
+  const ids = new Set(taskIds);
+  let grew = true;
+  while (grew) {
+    grew = false;
+    for (const op of queue) {
+      if (op.type === 'task.create' && !op.inFlight && !ids.has(op.tempId) && ids.has(op.body?.parent_id)) {
+        ids.add(op.tempId);
+        grew = true;
+      }
+    }
+  }
+  return queue.filter((op) => {
+    if (op.type === 'task.create') return op.inFlight || !ids.has(op.tempId);
+    if (op.type === 'task.patch' || op.type === 'task.delete') return !ids.has(op.id);
+    return true;
+  });
+}
+
+// Deleting a project that was never synced: its create, and everything queued inside it
+// (unsynced sub-projects, their tasks, edits to those), can never be replayed, so drop them all.
+function dropUnsyncedProject(queue, id) {
+  const projects = new Set([id]);
+  let grew = true;
+  while (grew) {
+    grew = false;
+    for (const op of queue) {
+      if (op.type === 'project.create' && !op.inFlight && !projects.has(op.tempId) && projects.has(op.body?.parent_id)) {
+        projects.add(op.tempId);
+        grew = true;
+      }
+    }
+  }
+  const tasks = new Set(
+    queue.filter((op) => op.type === 'task.create' && projects.has(op.body?.project_id)).map((op) => op.tempId)
+  );
+  return dropTaskOps(queue, tasks).filter((op) => {
+    if (op.type === 'project.create') return op.inFlight || !projects.has(op.tempId);
+    if (op.type === 'project.patch' || op.type === 'project.delete') return !projects.has(op.id);
+    return true;
+  });
 }
 
 export function createOfflineProject(fields, { userId, now = new Date().toISOString(), tempId } = {}) {
@@ -231,8 +291,16 @@ function remapQueuedOp(op, idMap) {
   }
 }
 
+// Queues written by older versions can hold a time or repeat on a create whose date was cleared.
+function normalizeCreateBody(body) {
+  if (body?.due_date) return body;
+  const { due_time, repeat_rule, ...rest } = body ?? {};
+  return rest;
+}
+
 async function replayOperation(op, client, idMap) {
   const mapped = remapQueuedOp(op, idMap);
+  if (mapped.type === 'task.create') mapped.body = normalizeCreateBody(mapped.body);
   switch (mapped.type) {
     case 'task.create': {
       const created = await client.request('POST', '/tasks', mapped.body);
@@ -262,19 +330,35 @@ async function replayOperation(op, client, idMap) {
 }
 
 export async function replayQueuedOperations(client, storage) {
-  const queue = loadQueue(storage);
-  if (!queue.length) return { replayed: 0 };
+  // Older queues have no sequence ids; give every op one so it can be acknowledged by identity.
+  const initial = loadQueue(storage);
+  if (!initial.length) return { replayed: 0 };
+  // A flag left by an interrupted replay means that request may not have landed: send it again.
+  saveQueue(initial.map(({ inFlight, ...op }) => (op.seq ? op : { ...op, seq: newSeq() })), storage);
 
   const idMap = new Map();
   let replayed = 0;
-  for (const op of queue) {
-    await replayOperation(op, client, idMap);
+  for (;;) {
+    // Re-read each time: edits can be queued while a request is in flight.
+    const queue = loadQueue(storage);
+    const op = queue[0];
+    if (!op) break;
+    op.inFlight = true;
+    saveQueue(queue, storage);
+    try {
+      await replayOperation(op, client, idMap);
+    } catch (err) {
+      const current = loadQueue(storage);
+      for (const item of current) if (item.seq === op.seq) delete item.inFlight;
+      saveQueue(current, storage);
+      throw err;
+    }
     replayed += 1;
-    // Persist remaining operations with resolved server IDs so a mid-replay failure
-    // doesn't leave dangling negative temp IDs in localStorage.
-    saveQueue(queue.slice(replayed).map((item) => remapQueuedOp(item, idMap)), storage);
+    // Acknowledge against the current queue, keeping anything queued meanwhile, and persist
+    // resolved server ids so a later failure doesn't leave dangling negative temp ids.
+    const current = loadQueue(storage).filter((item) => item.seq !== op.seq);
+    saveQueue(current.map((item) => remapQueuedOp(item, idMap)), storage);
   }
-  saveQueue([], storage);
   await client.refresh?.();
   return { replayed };
 }

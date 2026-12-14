@@ -10,8 +10,13 @@ import {
   queueTaskCreate,
   queueTaskPatch,
   queueTaskDelete,
+  queueProjectDelete,
   replayQueuedOperations
 } from './offlineStore.js';
+
+// The queue as stored, without the per-operation sequence ids.
+const queued = (storage) =>
+  JSON.parse(storage.getItem('toodue.offline.queue.v1')).map(({ seq, ...op }) => op);
 
 test('snapshot persists user, projects, and tasks for offline boot', () => {
   const storage = createMemoryStorage();
@@ -79,7 +84,7 @@ test('patching an unsynced local task merges into the pending create instead of 
 
   queueTaskPatch(-5, { name: 'Draft edited', priority: 1 }, storage);
 
-  assert.deepEqual(JSON.parse(storage.getItem('toodue.offline.queue.v1')), [
+  assert.deepEqual(queued(storage), [
     {
       type: 'task.create',
       tempId: -5,
@@ -133,7 +138,7 @@ test('replay stops and preserves queue when a request fails', async () => {
     /still offline/
   );
 
-  assert.deepEqual(JSON.parse(storage.getItem('toodue.offline.queue.v1')), [
+  assert.deepEqual(queued(storage), [
     { type: 'task.patch', id: 10, body: { completed: true } }
   ]);
 });
@@ -171,7 +176,61 @@ test('partial replay persists resolved server ids onto remaining queued operatio
     /dropped connection/
   );
 
-  assert.deepEqual(JSON.parse(storage.getItem('toodue.offline.queue.v1')), [
+  assert.deepEqual(queued(storage), [
     { type: 'task.create', tempId: -11, body: { project_id: 42, name: 'Pack passport' } }
   ]);
+});
+
+test('edits made while a create is in flight are queued, not lost', async () => {
+  const storage = createMemoryStorage();
+  queueTaskCreate(
+    createOfflineTask({ project_id: 1, name: 'Draft' }, { userId: 7, tempId: -20 }),
+    storage
+  );
+  const sent = [];
+  await replayQueuedOperations(
+    {
+      request: async (method, path, body) => {
+        sent.push([method, path, body]);
+        // The user renames the task while its POST is still on the wire.
+        if (sent.length === 1) queueTaskPatch(-20, { name: 'Draft renamed' }, storage);
+        return method === 'POST' ? { id: 99 } : {};
+      }
+    },
+    storage
+  );
+  assert.deepEqual(sent, [
+    ['POST', '/tasks', { project_id: 1, name: 'Draft' }],
+    ['PATCH', '/tasks/99', { name: 'Draft renamed' }]
+  ]);
+  assert.deepEqual(queued(storage), []);
+});
+
+test('deleting an unsynced project drops its unsynced sub-projects, tasks and their edits', () => {
+  const storage = createMemoryStorage();
+  queueProjectCreate(createOfflineProject({ name: 'Parent' }, { userId: 7, tempId: -1 }), storage);
+  queueProjectCreate(createOfflineProject({ name: 'Child', parent_id: -1 }, { userId: 7, tempId: -2 }), storage);
+  queueTaskCreate(createOfflineTask({ project_id: -2, name: 'Inside' }, { userId: 7, tempId: -3 }), storage);
+  queueTaskCreate(createOfflineTask({ project_id: 1, parent_id: -3, name: 'Sub' }, { userId: 7, tempId: -4 }), storage);
+  queueTaskPatch(10, { name: 'Unrelated' }, storage);
+
+  queueProjectDelete(-1, storage);
+
+  assert.deepEqual(queued(storage), [{ type: 'task.patch', id: 10, body: { name: 'Unrelated' } }]);
+});
+
+test('replay drops a time or repeat left on a dateless create by an older version', async () => {
+  const storage = createMemoryStorage();
+  storage.setItem(
+    'toodue.offline.queue.v1',
+    JSON.stringify([
+      { type: 'task.create', tempId: -1, body: { project_id: 1, name: 'Old', due_time: '09:00', repeat_rule: 'daily' } }
+    ])
+  );
+  const sent = [];
+  await replayQueuedOperations(
+    { request: async (method, path, body) => (sent.push(body), { id: 5 }) },
+    storage
+  );
+  assert.deepEqual(sent, [{ project_id: 1, name: 'Old' }]);
 });

@@ -342,6 +342,14 @@ pub async fn remove(
         return Err(ApiError::bad_request("the inbox cannot be deleted"));
     }
     let mut tx = st.db.pool.begin().await?;
+    if st.db.kind == crate::db::DbKind::Sqlite {
+        // Take SQLite's single writer slot before reading the subtree, so a competing write
+        // waits for us instead of failing our deferred transaction's upgrade.
+        sqlx::query("UPDATE projects SET name = name WHERE id = ?")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+    }
     let cte = "WITH RECURSIVE sub(id) AS ( \
         SELECT id FROM projects WHERE id = ? \
         UNION ALL \
@@ -372,8 +380,20 @@ pub async fn remove(
     if !files.is_empty() {
         let dir = st.data_dir.join("attachments");
         let names: Vec<String> = files.into_iter().map(|r| r.0).collect();
+        let pool = st.db.pool.clone();
         tokio::spawn(async move {
             for name in names {
+                // A task moved out of the project while it was being deleted keeps its
+                // attachment row; leave any file that is still referenced.
+                let still_used: Result<Option<(i64,)>, _> = sqlx::query_as(&*crate::db::sql(
+                    "SELECT 1 FROM attachments WHERE stored_name = ?",
+                ))
+                .bind(&name)
+                .fetch_optional(&pool)
+                .await;
+                if !matches!(still_used, Ok(None)) {
+                    continue;
+                }
                 if let Err(e) = tokio::fs::remove_file(dir.join(&name)).await {
                     tracing::warn!("remove attachment file {name}: {e}");
                 }

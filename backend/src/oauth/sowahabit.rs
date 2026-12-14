@@ -144,7 +144,7 @@ pub(super) async fn token(
             }
             let code_hash = hash_token(code);
             // Lock the grant before the code. Settings deletes the grant and cascades to its codes.
-            let (grant_id, _) = lock_code_grant(&mut tx, &code_hash, true)
+            let (grant_id, _, _) = lock_code_grant(&mut tx, &code_hash, true)
                 .await?
                 .ok_or_else(invalid_code)?;
             let consumed = sqlx::query(&*crate::db::sql(

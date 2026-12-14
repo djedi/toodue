@@ -400,9 +400,11 @@ function handleEvent({ type, data: d }) {
   saveCurrentSnapshot();
 }
 
-function dropProjectLocally(id) {
+// `cascade` is for a delete made here: the server removes the whole subtree. Server events name
+// each removed project on its own, and losing access to a parent leaves its children reachable.
+function dropProjectLocally(id, { cascade = false } = {}) {
   const dropped = new Set([id]);
-  let grew = true;
+  let grew = cascade;
   while (grew) {
     grew = false;
     for (const p of data.projects) {
@@ -878,7 +880,7 @@ export async function deleteProject(id) {
     queueProjectDelete(id);
     offlineToast();
   }
-  dropProjectLocally(id);
+  dropProjectLocally(id, { cascade: true });
   saveCurrentSnapshot();
 }
 

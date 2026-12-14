@@ -953,6 +953,9 @@ pub async fn update(
     if b.repeat_rule.as_ref().is_some_and(Option::is_some) && new_due_date.is_none() {
         return Err(ApiError::bad_request("repeating tasks require a due_date"));
     }
+    if b.due_time.as_ref().is_some_and(Option::is_some) && new_due_date.is_none() {
+        return Err(ApiError::bad_request("due_time requires a due_date"));
+    }
     if new_due_date.is_none() {
         new_due_time = None;
         new_repeat_rule = None;

@@ -77,7 +77,11 @@ process.stdin.on('data', (chunk) => {
       error(null, -32700, 'Parse error');
       continue;
     }
-    handle(msg).catch((e) => error(msg?.id ?? null, -32603, e.message));
+    if (!msg || typeof msg !== 'object' || Array.isArray(msg) || typeof msg.method !== 'string') {
+      error(msg && typeof msg === 'object' && !Array.isArray(msg) ? (msg.id ?? null) : null, -32600, 'Invalid Request');
+      continue;
+    }
+    handle(msg).catch((e) => error(msg.id ?? null, -32603, e.message));
   }
 });
 async function handle(msg) {

@@ -13,7 +13,7 @@ use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Redirect;
 use axum::Json;
-use chrono::{Duration, NaiveDate, NaiveDateTime, NaiveTime, Utc};
+use chrono::{DateTime, Duration, NaiveDate, NaiveDateTime, Utc};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -881,21 +881,15 @@ async fn apply_event(st: &AppState, user_id: i64, ev: &Value) -> GRes<()> {
     }
 
     let (new_date, new_time) = if let Some(d) = ev["start"]["date"].as_str() {
-        if NaiveDate::parse_from_str(d, "%Y-%m-%d").is_err() {
-            return Ok(());
-        }
-        (Some(d.to_string()), None)
-    } else if let Some(dt) = ev["start"]["dateTime"].as_str() {
-        let (Some(d), Some(t)) = (dt.get(..10), dt.get(11..16)) else {
+        let Ok(date) = NaiveDate::parse_from_str(d, "%Y-%m-%d") else {
             return Ok(());
         };
-        if NaiveDate::parse_from_str(d, "%Y-%m-%d").is_err()
-            || NaiveTime::parse_from_str(t, "%H:%M").is_err()
-        {
+        (Some(date.format("%Y-%m-%d").to_string()), None)
+    } else if let Some(dt) = ev["start"]["dateTime"].as_str() {
+        let Some((date, time)) = parse_event_datetime(dt) else {
             return Ok(());
-        }
-        // Take the wall-clock part; events live in the user's own timezone.
-        (Some(d.to_string()), Some(t.to_string()))
+        };
+        (Some(date), Some(time))
     } else {
         return Ok(());
     };
@@ -959,5 +953,27 @@ pub async fn renew_channels(st: &AppState) {
                 tracing::warn!("gcal sync token for user {user_id}: {e}");
             }
         }
+    }
+}
+
+/// Google sends RFC 3339 timestamps. Keep the wall-clock date and time in the event's own offset:
+/// events live in the user's own timezone. Anything that doesn't parse whole is rejected.
+fn parse_event_datetime(dt: &str) -> Option<(String, String)> {
+    let local = DateTime::parse_from_rfc3339(dt).ok()?.naive_local();
+    Some((local.format("%Y-%m-%d").to_string(), local.format("%H:%M").to_string()))
+}
+
+#[cfg(test)]
+mod event_datetime_tests {
+    use super::parse_event_datetime;
+
+    #[test]
+    fn keeps_wall_clock_and_rejects_garbage() {
+        assert_eq!(
+            parse_event_datetime("2026-12-14T09:30:00-07:00"),
+            Some(("2026-12-14".into(), "09:30".into()))
+        );
+        assert_eq!(parse_event_datetime("2026-12-14X09:30garbage"), None);
+        assert_eq!(parse_event_datetime("2026-12-14T09:30"), None);
     }
 }
