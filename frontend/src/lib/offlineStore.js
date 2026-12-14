@@ -194,7 +194,9 @@ export function queueProjectCreate(project, storage) {
 
 export function queueProjectPatch(id, body, storage) {
   const queue = loadQueue(storage);
-  const create = mergeTarget(queue, 'project.create', id, body);
+  // Moves stay in order as their own operations: folding one into an earlier create can turn
+  // a later, valid move into a loop of nested projects on the server.
+  const create = 'parent_id' in body ? null : mergeTarget(queue, 'project.create', id, body);
   if (create) create.body = { ...create.body, ...body };
   else push(queue, { type: 'project.patch', id, body });
   saveQueue(queue, storage);
@@ -388,28 +390,43 @@ async function replayOperation(op, client, idMap) {
 }
 
 export async function replayQueuedOperations(client, storage) {
+  // Pin the account now: a replay that waits for the lock must not process a queue written
+  // after a sign-out and a new sign-in.
+  const epoch = storageOrDefault(storage).getItem(EPOCH_KEY);
   // The queue is shared by every open tab: only one may replay it at a time.
   const locks = storage ? null : globalThis.navigator?.locks;
   if (locks) {
-    return locks.request('toodue-offline-replay', () => replayLocked(client, storage));
+    return locks.request('toodue-offline-replay', () => replayLocked(client, storage, epoch));
   }
-  return replayLocked(client, storage);
+  return replayLocked(client, storage, epoch);
 }
 
-async function replayLocked(client, storage) {
-  // Older queues have no sequence ids; give every op one so it can be acknowledged by identity.
-  const initial = loadQueue(storage);
-  if (!initial.length) {
-    // Another tab may have replayed it while we waited for the lock: still pick up its result.
-    await client.refresh?.();
-    return { replayed: 0 };
-  }
-  // A flag left by an interrupted replay means that request may not have landed: send it again.
-  saveQueue(initial.map(({ inFlight, ...op }) => (op.seq ? op : { ...op, seq: newSeq() })), storage);
-
+async function replayLocked(client, storage, epoch) {
   const s = storageOrDefault(storage);
-  const epoch = s.getItem(EPOCH_KEY);
   const signedOut = () => s.getItem(EPOCH_KEY) !== epoch;
+  if (signedOut()) return { replayed: 0 };
+
+  let replayed = 0;
+  const initial = loadQueue(storage);
+  if (initial.length) {
+    // A flag left by an interrupted replay means that request may not have landed: send it
+    // again. Older queues have no sequence ids; give every op one to acknowledge it by.
+    saveQueue(initial.map(({ inFlight, ...op }) => (op.seq ? op : { ...op, seq: newSeq() })), storage);
+    replayed = await drain(client, storage, signedOut);
+    if (signedOut()) return { replayed };
+  }
+  // Also when the queue was already empty: another tab may have replayed it while we waited.
+  await client.refresh?.();
+  // An edit that failed during the refresh may have queued more work: send it now.
+  if (!signedOut() && loadQueue(storage).length) {
+    const more = await replayLocked(client, storage, epoch);
+    return { replayed: replayed + more.replayed };
+  }
+  return { replayed };
+}
+
+async function drain(client, storage, signedOut) {
+  const s = storageOrDefault(storage);
   const idMap = new Map(safeJsonParse(s.getItem(ID_MAP_KEY), []));
   let replayed = 0;
   for (;;) {
@@ -417,33 +434,30 @@ async function replayLocked(client, storage) {
     const queue = loadQueue(storage);
     const op = queue[0];
     if (!op) break;
-    op.inFlight = true;
-    saveQueue(queue, storage);
-    try {
-      await replayOperation(op, client, idMap);
-    } catch (err) {
-      if (signedOut()) throw err;
-      const current = loadQueue(storage);
-      for (const item of current) if (item.seq === op.seq) delete item.inFlight;
-      saveQueue(current, storage);
-      throw err;
+    // A create whose server id was saved, but whose acknowledgement wasn't (the app stopped in
+    // between), already exists: don't create it twice.
+    const done = op.type.endsWith('.create') && idMap.has(op.tempId);
+    if (!done) {
+      op.inFlight = true;
+      saveQueue(queue, storage);
+      try {
+        await replayOperation(op, client, idMap);
+      } catch (err) {
+        if (signedOut()) throw err;
+        const current = loadQueue(storage);
+        for (const item of current) if (item.seq === op.seq) delete item.inFlight;
+        saveQueue(current, storage);
+        throw err;
+      }
+      if (signedOut()) return replayed; // the queue now belongs to someone else
+      replayed += 1;
     }
-    if (signedOut()) return { replayed }; // the queue now belongs to someone else
-    replayed += 1;
     // Acknowledge against the current queue, keeping anything queued meanwhile, and persist
-    // resolved server ids so a later failure doesn't leave dangling negative temp ids.
+    // resolved server ids so a later failure doesn't leave dangling negative temp ids. The id
+    // map is kept until sign-out: the UI may still show (and edit) temporary rows.
     s.setItem(ID_MAP_KEY, JSON.stringify([...idMap]));
     const current = loadQueue(storage).filter((item) => item.seq !== op.seq);
     saveQueue(current.map((item) => remapQueuedOp(item, idMap)), storage);
   }
-  // Keep the id map until sign-out: the UI may still show (and edit) temporary rows until it has
-  // refreshed. It holds one small pair per offline create.
-  s.setItem(ID_MAP_KEY, JSON.stringify([...idMap]));
-  await client.refresh?.();
-  // An edit that failed during the refresh may have queued more work: send it now.
-  if (!signedOut() && loadQueue(storage).length) {
-    const more = await replayLocked(client, storage);
-    return { replayed: replayed + more.replayed };
-  }
-  return { replayed };
+  return replayed;
 }

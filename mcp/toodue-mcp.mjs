@@ -77,8 +77,12 @@ process.stdin.on('data', (chunk) => {
       error(null, -32700, 'Parse error');
       continue;
     }
-    if (!msg || typeof msg !== 'object' || Array.isArray(msg) || typeof msg.method !== 'string') {
-      error(msg && typeof msg === 'object' && !Array.isArray(msg) ? (msg.id ?? null) : null, -32600, 'Invalid Request');
+    // JSON-RPC 2.0: an object with jsonrpc "2.0", a string method, and an id that is a string,
+    // number, or null when present.
+    const isObject = msg && typeof msg === 'object' && !Array.isArray(msg);
+    const validId = isObject && (msg.id === undefined || msg.id === null || ['string', 'number'].includes(typeof msg.id));
+    if (!isObject || msg.jsonrpc !== '2.0' || typeof msg.method !== 'string' || !validId) {
+      error(validId ? (msg.id ?? null) : null, -32600, 'Invalid Request');
       continue;
     }
     handle(msg).catch((e) => error(msg.id ?? null, -32603, e.message));

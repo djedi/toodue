@@ -398,14 +398,23 @@ async fn fetch_metadata_document(st: &AppState, client_id: &str) -> Result<Clien
         return Err("client_id URL host is not allowed".into());
     }
     let port = url.port_or_known_default().unwrap_or(443);
-    let addrs: Vec<std::net::SocketAddr> = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        tokio::net::lookup_host((host, port)),
-    )
-    .await
-    .map_err(|_| "timed out resolving client metadata host".to_string())?
-    .map_err(|_| "could not resolve client metadata host".to_string())?
-    .collect();
+    // IP literals (host_str() keeps IPv6 brackets) need no lookup; names are resolved once here.
+    let literal = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse::<IpAddr>()
+        .ok();
+    let addrs: Vec<std::net::SocketAddr> = match literal {
+        Some(ip) => vec![std::net::SocketAddr::new(ip, port)],
+        None => tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            tokio::net::lookup_host((host, port)),
+        )
+        .await
+        .map_err(|_| "timed out resolving client metadata host".to_string())?
+        .map_err(|_| "could not resolve client metadata host".to_string())?
+        .collect(),
+    };
     if addrs.is_empty() {
         return Err("could not resolve client metadata host".into());
     }
@@ -414,8 +423,11 @@ async fn fetch_metadata_document(st: &AppState, client_id: &str) -> Result<Clien
     }
     // Connect only to the addresses checked above (no second DNS lookup that could answer
     // differently), never through a proxy, and never follow redirects.
-    let client = reqwest::Client::builder()
-        .resolve_to_addrs(host, &addrs)
+    let mut builder = reqwest::Client::builder();
+    if literal.is_none() {
+        builder = builder.resolve_to_addrs(host, &addrs);
+    }
+    let client = builder
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(std::time::Duration::from_secs(5))

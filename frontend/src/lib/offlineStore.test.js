@@ -370,3 +370,35 @@ test('a replay still running when the user signs out stops writing to the queue'
   assert.deepEqual(queued(storage).map((op) => [op.tempId, op.body.name]), [[-1, 'Next user']]);
   assert.equal(storage.getItem('toodue.offline.idMap.v1'), null);
 });
+
+test('offline project moves replay in order instead of folding into creates', async () => {
+  const storage = createMemoryStorage();
+  queueProjectCreate(createOfflineProject({ name: 'A' }, { userId: 7, tempId: -1 }), storage);
+  queueProjectCreate(createOfflineProject({ name: 'B' }, { userId: 7, tempId: -2 }), storage);
+  queueProjectPatch(-1, { parent_id: -2 }, storage);
+  queueProjectPatch(-1, { parent_id: null }, storage);
+  queueProjectPatch(-2, { parent_id: -1 }, storage);
+  const sent = [];
+  let next = 10;
+  await replayQueuedOperations(
+    { request: async (m, path, body) => (sent.push(`${m} ${path} ${JSON.stringify(body)}`), { id: next++ }) },
+    storage
+  );
+  assert.deepEqual(sent, [
+    'POST /projects {"name":"A","color":"slate"}',
+    'POST /projects {"name":"B","color":"slate"}',
+    'PATCH /projects/10 {"parent_id":11}',
+    'PATCH /projects/10 {"parent_id":null}',
+    'PATCH /projects/11 {"parent_id":10}'
+  ]);
+});
+
+test('a create whose server id was saved before its acknowledgement is not sent again', async () => {
+  const storage = createMemoryStorage();
+  queueTaskCreate(createOfflineTask({ project_id: 1, name: 'Once' }, { userId: 7, tempId: -5 }), storage);
+  queueTaskPatch(-5, { name: 'Once' }, storage);
+  storage.setItem('toodue.offline.idMap.v1', JSON.stringify([[-5, 55]])); // stopped mid-acknowledgement
+  const sent = [];
+  await replayQueuedOperations({ request: async (m, path) => (sent.push(`${m} ${path}`), {}) }, storage);
+  assert.deepEqual(sent, []);
+});

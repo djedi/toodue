@@ -449,10 +449,20 @@ pub async fn remove(
     for (pid, uid) in member_rows {
         recipients_by_project.entry(pid).or_default().push(uid);
     }
-    for (pid,) in deleted_projects {
-        if let Some(recipients) = recipients_by_project.remove(&pid) {
-            st.hub
-                .publish(recipients, "project.remove", json!({ "id": pid }));
+    if deleted_projects.len() > 32 {
+        // A burst of per-project events could overrun the event buffer: ask everyone affected
+        // to reload once instead.
+        let mut everyone: Vec<i64> = recipients_by_project.into_values().flatten().collect();
+        everyone.sort_unstable();
+        everyone.dedup();
+        st.hub.publish(everyone.clone(), "projects.refresh", json!({}));
+        st.hub.publish(everyone, "tasks.refresh", json!({}));
+    } else {
+        for (pid,) in deleted_projects {
+            if let Some(recipients) = recipients_by_project.remove(&pid) {
+                st.hub
+                    .publish(recipients, "project.remove", json!({ "id": pid }));
+            }
         }
     }
     crate::gcal::spawn_orphan_cleanup(&st);
