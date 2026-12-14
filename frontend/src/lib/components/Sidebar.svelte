@@ -1,6 +1,7 @@
 <script>
   import { data, ui, navigate, inboxProject, addProject, toast, activeCounts } from '../state.svelte.js';
   import { todayStr } from '../dates.js';
+  import { currentDay } from '../today.svelte.js';
   import { getQuickAddDefaults } from '../quickAdd.js';
   import BrandLogo from './BrandLogo.svelte';
   import {
@@ -20,11 +21,14 @@
     data.tasks.filter((t) => t.project_id === inbox?.id && !t.completed_at).length
   );
   const todayCount = $derived(
-    data.tasks.filter((t) => t.due_date && t.due_date <= todayStr() && !t.completed_at).length
+    data.tasks.filter((t) => t.due_date && t.due_date <= currentDay() && !t.completed_at).length
   );
   const counts = $derived(activeCounts());
+  const visibleProjectIds = $derived(
+    new Set(data.projects.filter((p) => !p.is_inbox).map((p) => p.id))
+  );
   const rootProjects = $derived(
-    data.projects.filter((p) => !p.is_inbox && !p.parent_id)
+    data.projects.filter((p) => !p.is_inbox && (!p.parent_id || !visibleProjectIds.has(p.parent_id)))
   );
 
   function children(id) {

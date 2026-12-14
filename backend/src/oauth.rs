@@ -7,6 +7,7 @@
 //! The consent screen itself lives in the SPA at `/connect`.
 
 use std::collections::HashMap;
+use std::net::IpAddr;
 
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
@@ -81,6 +82,65 @@ pub fn resource_metadata_url(headers: &HeaderMap) -> String {
 
 fn is_loopback_host(host: &str) -> bool {
     matches!(host, "localhost" | "127.0.0.1" | "[::1]" | "::1")
+}
+
+fn valid_client_uri(uri: &str) -> bool {
+    Url::parse(uri).is_ok_and(|u| u.scheme() == "https" && u.host_str().is_some())
+}
+
+fn is_disallowed_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                // Carrier-grade NAT (100.64.0.0/10)
+                || (a == 100 && (64..=127).contains(&b))
+                // "This network" (0.0.0.0/8), IETF protocol assignments (192.0.0.0/24),
+                // benchmarking (198.18.0.0/15), and reserved (240.0.0.0/4)
+                || a == 0
+                || (a == 192 && b == 0 && v4.octets()[2] == 0)
+                || (a == 198 && (b == 18 || b == 19))
+                || a >= 240
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_disallowed_ip(IpAddr::V4(v4));
+            }
+            let seg0 = v6.segments()[0];
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                // Unique local (fc00::/7), link-local (fe80::/10), deprecated site-local
+                // (fec0::/10), local-use NAT64 (64:ff9b:1::/48), documentation (2001:db8::/32)
+                || (seg0 & 0xfe00) == 0xfc00
+                || (seg0 & 0xffc0) == 0xfe80
+                || (seg0 & 0xffc0) == 0xfec0
+                || (seg0 == 0x64 && v6.segments()[1] == 0xff9b && v6.segments()[2] == 1)
+                || (seg0 == 0x2001 && v6.segments()[1] == 0xdb8)
+        }
+    }
+}
+
+fn is_disallowed_host(host: &str) -> bool {
+    let lower = host.trim_end_matches('.').to_ascii_lowercase();
+    if lower.is_empty()
+        || lower == "localhost"
+        || lower.ends_with(".localhost")
+        || lower.ends_with(".local")
+        || lower.ends_with(".internal")
+    {
+        return true;
+    }
+    if let Ok(ip) = lower.trim_matches(['[', ']']).parse::<IpAddr>() {
+        return is_disallowed_ip(ip);
+    }
+    false
 }
 
 /// Normalizes a space-separated scope string to known scopes in canonical order.
@@ -240,7 +300,7 @@ pub async fn register(
             "client metadata is reserved",
         ));
     }
-    let client_uri = b.client_uri.filter(|u| u.starts_with("https://"));
+    let client_uri = b.client_uri.filter(|u| valid_client_uri(u));
     let client_id = format!("tdc_{}", &random_token()[..32]);
     sqlx::query(&*crate::db::sql(
         "INSERT INTO oauth_clients (id, name, client_uri, redirect_uris) VALUES (?, ?, ?, ?)",
@@ -331,19 +391,64 @@ async fn fetch_metadata_document(st: &AppState, client_id: &str) -> Result<Clien
     if url.scheme() != "https" || url.path() == "/" || url.fragment().is_some() {
         return Err("client_id URL must be https with a path".into());
     }
-    let res = st
-        .http
-        .get(url)
+    let Some(host) = url.host_str() else {
+        return Err("client_id URL must have a host".into());
+    };
+    if is_disallowed_host(host) {
+        return Err("client_id URL host is not allowed".into());
+    }
+    let port = url.port_or_known_default().unwrap_or(443);
+    // IP literals (host_str() keeps IPv6 brackets) need no lookup; names are resolved once here.
+    let literal = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse::<IpAddr>()
+        .ok();
+    let addrs: Vec<std::net::SocketAddr> = match literal {
+        Some(ip) => vec![std::net::SocketAddr::new(ip, port)],
+        None => tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            tokio::net::lookup_host((host, port)),
+        )
+        .await
+        .map_err(|_| "timed out resolving client metadata host".to_string())?
+        .map_err(|_| "could not resolve client metadata host".to_string())?
+        .collect(),
+    };
+    if addrs.is_empty() {
+        return Err("could not resolve client metadata host".into());
+    }
+    if addrs.iter().any(|a| is_disallowed_ip(a.ip())) {
+        return Err("client_id URL resolves to a disallowed address".into());
+    }
+    // Connect only to the addresses checked above (no second DNS lookup that could answer
+    // differently), never through a proxy, and never follow redirects.
+    let mut builder = reqwest::Client::builder();
+    if literal.is_none() {
+        builder = builder.resolve_to_addrs(host, &addrs);
+    }
+    let client = builder
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(std::time::Duration::from_secs(5))
         .timeout(std::time::Duration::from_secs(5))
+        .build()
+        .map_err(|_| "could not build HTTP client".to_string())?;
+    let mut res = client
+        .get(url)
         .send()
         .await
         .map_err(|e| format!("could not fetch client metadata: {e}"))?;
     if !res.status().is_success() {
         return Err(format!("client metadata returned {}", res.status()));
     }
-    let bytes = res.bytes().await.map_err(|e| e.to_string())?;
-    if bytes.len() > 16 * 1024 {
-        return Err("client metadata document is too large".into());
+    const MAX_DOC_BYTES: usize = 16 * 1024;
+    let mut bytes = Vec::new();
+    while let Some(chunk) = res.chunk().await.map_err(|e| e.to_string())? {
+        if bytes.len().saturating_add(chunk.len()) > MAX_DOC_BYTES {
+            return Err("client metadata document is too large".into());
+        }
+        bytes.extend_from_slice(&chunk);
     }
     let doc: Value = serde_json::from_slice(&bytes).map_err(|_| "client metadata is not JSON")?;
     if doc["client_id"].as_str() != Some(client_id) {
@@ -368,7 +473,7 @@ async fn fetch_metadata_document(st: &AppState, client_id: &str) -> Result<Clien
     }
     let client_uri = doc["client_uri"]
         .as_str()
-        .filter(|u| u.starts_with("https://"))
+        .filter(|u| valid_client_uri(u))
         .map(String::from);
     let uris_json = serde_json::to_string(&redirect_uris).unwrap_or_default();
     sqlx::query(&*crate::db::sql(
@@ -670,6 +775,10 @@ pub async fn decide(
         .bind(&scope)
         .fetch_one(&mut *tx)
         .await?;
+        // Sow a Habit has its own fixed scope outside read/write/delete; nothing to narrow there.
+        if req.client_id != sowahabit::CLIENT_ID {
+            narrow_grant_credentials(&mut tx, grant_id, &scope).await?;
+        }
         let code = random_token();
         sqlx::query(&*crate::db::sql(
             "INSERT INTO oauth_codes (code_hash, grant_id, redirect_uri, code_challenge, scope, expires_at) \
@@ -778,18 +887,64 @@ async fn lock_code_grant(
     tx: &mut Transaction<'_, Any>,
     code_hash: &str,
     scoped: bool,
-) -> Result<Option<(i64, String)>, sqlx::Error> {
+) -> Result<Option<(i64, String, String)>, sqlx::Error> {
     let comparison = if scoped { "=" } else { "<>" };
     let statement = format!(
         "UPDATE oauth_grants SET scope = scope WHERE id = \
          (SELECT grant_id FROM oauth_codes WHERE code_hash = ?) \
-         AND client_id {comparison} ? RETURNING id, client_id",
+         AND client_id {comparison} ? RETURNING id, client_id, scope",
     );
     sqlx::query_as(&*crate::db::sql(&statement))
         .bind(code_hash)
         .bind(sowahabit::CLIENT_ID)
         .fetch_optional(&mut **tx)
         .await
+}
+
+/// The scopes of `scope` that `allowed` still permits, in canonical order ("" if none).
+pub fn clamp_scope(scope: &str, allowed: &str) -> String {
+    let allowed = parse_scope(allowed);
+    parse_scope(scope)
+        .into_iter()
+        .filter(|s| allowed.contains(s))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Consent changed: permanently cut existing tokens and unused codes down to the new scopes, and
+/// drop any left with none, so a later re-widening can't revive what the user took away.
+async fn narrow_grant_credentials(
+    tx: &mut Transaction<'_, Any>,
+    grant_id: i64,
+    scope: &str,
+) -> Result<(), sqlx::Error> {
+    for (table, key) in [("oauth_tokens", "token_hash"), ("oauth_codes", "code_hash")] {
+        let rows: Vec<(String, String)> = sqlx::query_as(&*crate::db::sql(&format!(
+            "SELECT {key}, scope FROM {table} WHERE grant_id = ?"
+        )))
+        .bind(grant_id)
+        .fetch_all(&mut **tx)
+        .await?;
+        for (hash, current) in rows {
+            let narrowed = clamp_scope(&current, scope);
+            if narrowed == current {
+                continue;
+            }
+            if narrowed.is_empty() {
+                sqlx::query(&*crate::db::sql(&format!("DELETE FROM {table} WHERE {key} = ?")))
+                    .bind(hash)
+                    .execute(&mut **tx)
+                    .await?;
+            } else {
+                sqlx::query(&*crate::db::sql(&format!("UPDATE {table} SET scope = ? WHERE {key} = ?")))
+                    .bind(narrowed)
+                    .bind(hash)
+                    .execute(&mut **tx)
+                    .await?;
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn pkce_challenge(verifier: &str) -> String {
@@ -817,7 +972,7 @@ pub async fn token(
             let code_hash = hash_token(code);
             let invalid =
                 || OAuthError::bad("invalid_grant", "authorization code is invalid or expired");
-            let (grant_id, grant_client) = lock_code_grant(&mut tx, &code_hash, false)
+            let (grant_id, grant_client, grant_scope) = lock_code_grant(&mut tx, &code_hash, false)
                 .await?
                 .ok_or_else(invalid)?;
             let row: Option<(String, String, String, String)> = sqlx::query_as(&*crate::db::sql(
@@ -848,6 +1003,12 @@ pub async fn token(
                 tx.commit().await?;
                 return Err(error);
             }
+            // The user may have narrowed consent since this code was issued.
+            let scope = clamp_scope(&scope, &grant_scope);
+            if scope.is_empty() {
+                tx.commit().await?;
+                return Err(invalid());
+            }
             issue_tokens(&mut tx, grant_id, &scope).await?
         }
         Some("refresh_token") => {
@@ -856,17 +1017,17 @@ pub async fn token(
             let token_hash = hash_token(refresh);
             let invalid =
                 || OAuthError::bad("invalid_grant", "refresh token is invalid or expired");
-            let grant: Option<i64> = sqlx::query_scalar(&*crate::db::sql(
+            let grant: Option<(i64, String)> = sqlx::query_as(&*crate::db::sql(
                 "UPDATE oauth_grants SET scope = scope WHERE id = \
                  (SELECT grant_id FROM oauth_tokens WHERE token_hash = ? AND kind = 'refresh') \
-                 AND client_id = ? RETURNING id",
+                 AND client_id = ? RETURNING id, scope",
             ))
             .bind(&token_hash)
             .bind(client_id)
             .fetch_optional(&mut *tx)
             .await?;
-            let grant_id = grant.ok_or_else(invalid)?;
-            let scope: String = sqlx::query_scalar(&*crate::db::sql(
+            let (grant_id, grant_scope) = grant.ok_or_else(invalid)?;
+            let token_scope: String = sqlx::query_scalar(&*crate::db::sql(
                 "DELETE FROM oauth_tokens WHERE token_hash = ? AND grant_id = ? \
                  AND kind = 'refresh' AND expires_at > ? RETURNING scope",
             ))
@@ -876,16 +1037,24 @@ pub async fn token(
             .fetch_optional(&mut *tx)
             .await?
             .ok_or_else(invalid)?;
+            // Clamp to the grant's current scopes in case the user narrowed permissions.
+            let allowed_grant = parse_scope(&grant_scope);
+            let current: Vec<&'static str> = parse_scope(&token_scope)
+                .into_iter()
+                .filter(|s| allowed_grant.contains(s))
+                .collect();
+            if current.is_empty() {
+                return Err(invalid());
+            }
             let scope = match get("scope") {
                 Some(s) => {
-                    let current = parse_scope(&scope);
                     let wanted = parse_scope(s);
                     if wanted.is_empty() || !wanted.iter().all(|w| current.contains(w)) {
                         return Err(OAuthError::bad("invalid_scope", "scope exceeds the grant"));
                     }
                     wanted.join(" ")
                 }
-                None => scope,
+                None => current.join(" "),
             };
             issue_tokens(&mut tx, grant_id, &scope).await?
         }
@@ -933,8 +1102,8 @@ pub async fn access_from_token(st: &AppState, token: &str) -> ApiResult<Option<O
     if token.starts_with(sowahabit::ACCESS_PREFIX) {
         return sowahabit::access_from_token(st, token).await;
     }
-    let row: Option<(i64, String, String, i64, String)> = sqlx::query_as(&*crate::db::sql(
-        "SELECT u.id, u.email, u.name, g.id, t.scope FROM oauth_tokens t \
+    let row: Option<(i64, String, String, i64, String, String)> = sqlx::query_as(&*crate::db::sql(
+        "SELECT u.id, u.email, u.name, g.id, t.scope, g.scope FROM oauth_tokens t \
          JOIN oauth_grants g ON g.id = t.grant_id JOIN users u ON u.id = g.user_id \
          WHERE t.token_hash = ? AND t.kind = 'access' AND t.expires_at > ?",
     ))
@@ -942,13 +1111,21 @@ pub async fn access_from_token(st: &AppState, token: &str) -> ApiResult<Option<O
     .bind(now_iso())
     .fetch_optional(&st.db.pool)
     .await?;
-    let Some((id, email, name, grant_id, scope)) = row else {
+    let Some((id, email, name, grant_id, token_scope, grant_scope)) = row else {
         return Ok(None);
     };
+    let allowed_grant = parse_scope(&grant_scope);
+    let scopes: Vec<&'static str> = parse_scope(&token_scope)
+        .into_iter()
+        .filter(|s| allowed_grant.contains(s))
+        .collect();
+    if scopes.is_empty() {
+        return Ok(None);
+    }
     mark_grant_used(st, grant_id).await?;
     Ok(Some(OAuthAccess {
         user: User { id, email, name },
-        scopes: parse_scope(&scope),
+        scopes,
     }))
 }
 
@@ -1038,6 +1215,50 @@ pub async fn cleanup(st: &AppState) {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn narrowed_consent_stays_narrow_after_rewidening() {
+        sqlx::any::install_default_drivers();
+        let pool = sqlx::any::AnyPoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::raw_sql(include_str!("schema.sql")).execute(&pool).await.unwrap();
+        sqlx::raw_sql(
+            "INSERT INTO users (id, email, name, password_hash, ics_token) VALUES (1, 'a@example.test', 'A', 'x', 'a');
+             INSERT INTO oauth_clients (id, name, redirect_uris) VALUES ('tdc_x', 'X', '[]');
+             INSERT INTO oauth_grants (id, user_id, client_id, scope) VALUES (5, 1, 'tdc_x', 'read write delete');
+             INSERT INTO oauth_tokens (token_hash, grant_id, kind, scope, expires_at) VALUES
+               ('acc', 5, 'access', 'read write delete', '2999-01-01T00:00:00.000Z'),
+               ('ref', 5, 'refresh', 'write', '2999-01-01T00:00:00.000Z');
+             INSERT INTO oauth_codes (code_hash, grant_id, redirect_uri, code_challenge, scope, expires_at) VALUES
+               ('code', 5, 'https://example.test/cb', 'c', 'read write', '2999-01-01T00:00:00.000Z');",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // Narrow to read, then widen back to everything.
+        for scope in ["read", "read write delete"] {
+            let mut tx = pool.begin().await.unwrap();
+            narrow_grant_credentials(&mut tx, 5, scope).await.unwrap();
+            tx.commit().await.unwrap();
+        }
+        let tokens: Vec<(String, String)> =
+            sqlx::query_as("SELECT token_hash, scope FROM oauth_tokens ORDER BY token_hash")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        // The write-only refresh token had nothing left after narrowing, so it's gone.
+        assert_eq!(tokens, vec![("acc".into(), "read".into())]);
+        let codes: Vec<(String,)> = sqlx::query_as("SELECT scope FROM oauth_codes")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(codes, vec![("read".into(),)]);
+        assert_eq!(clamp_scope("write read", "read delete"), "read");
+    }
+
     #[test]
     fn pkce_matches_rfc7636_example() {
         assert_eq!(
@@ -1103,6 +1324,25 @@ mod tests {
             ),
             "https://a.example/cb?x=1&code=abc&state=s+t"
         );
+    }
+
+    #[test]
+    fn client_uri_and_metadata_host_rules() {
+        assert!(valid_client_uri("https://example.com"));
+        assert!(valid_client_uri("https://example.com/app"));
+        assert!(!valid_client_uri("https://"));
+        assert!(!valid_client_uri("http://example.com"));
+        assert!(!valid_client_uri("javascript:alert(1)"));
+
+        assert!(is_disallowed_host("localhost"));
+        assert!(is_disallowed_host("foo.localhost"));
+        assert!(is_disallowed_host("127.0.0.1"));
+        assert!(is_disallowed_host("169.254.169.254"));
+        assert!(is_disallowed_host("10.0.0.1"));
+        assert!(is_disallowed_host("192.168.1.4"));
+        assert!(is_disallowed_host("[::1]"));
+        assert!(is_disallowed_host("metadata.internal"));
+        assert!(!is_disallowed_host("claude.ai"));
     }
 }
 

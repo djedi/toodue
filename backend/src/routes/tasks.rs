@@ -655,13 +655,18 @@ pub async fn search(
     if needle.is_empty() {
         return Err(ApiError::bad_request("q is required"));
     }
+    let escaped = needle
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_");
     let sql = format!(
         "SELECT {TASK_COLS} FROM tasks t WHERE t.project_id IN \
          (SELECT project_id FROM project_members WHERE user_id = ?) \
-         AND t.completed_at IS NULL AND (t.name LIKE ? OR t.description LIKE ?) \
+         AND t.completed_at IS NULL \
+         AND (LOWER(t.name) LIKE LOWER(?) ESCAPE '\\' OR LOWER(t.description) LIKE LOWER(?) ESCAPE '\\') \
          ORDER BY t.updated_at DESC LIMIT ?"
     );
-    let pattern = format!("%{needle}%");
+    let pattern = format!("%{escaped}%");
     let tasks = sqlx::query_as::<_, Task>(&*crate::db::sql(&sql))
         .bind(user.id)
         .bind(&pattern)
@@ -763,6 +768,9 @@ pub async fn create(
     }
     if let Some(t) = &b.due_time {
         validate_time(t)?;
+        if b.due_date.is_none() {
+            return Err(ApiError::bad_request("due_time requires a due_date"));
+        }
     }
     if let Some(d) = &b.deadline {
         validate_date(d)?;
@@ -813,7 +821,7 @@ pub async fn create(
 
 /// Distinguish a field that was omitted (`None`, leave unchanged) from one sent as
 /// JSON `null` (`Some(None)`, clear it). Plain `Option<Option<T>>` maps both to `None`.
-fn nullable<'de, D, T>(d: D) -> Result<Option<Option<T>>, D::Error>
+pub(crate) fn nullable<'de, D, T>(d: D) -> Result<Option<Option<T>>, D::Error>
 where
     D: serde::Deserializer<'de>,
     T: Deserialize<'de>,
@@ -879,7 +887,16 @@ pub async fn update(
         .fetch_optional(&mut *tx)
         .await?
         .ok_or_else(ApiError::not_found)?;
-    require_member(&st.db.pool, user.id, task.project_id).await?;
+    let member: Option<(i64,)> = sqlx::query_as(&*crate::db::sql(
+        "SELECT 1 FROM project_members WHERE project_id = ? AND user_id = ?",
+    ))
+    .bind(task.project_id)
+    .bind(user.id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if member.is_none() {
+        return Err(ApiError::forbidden());
+    }
     let moved_from = b
         .project_id
         .filter(|new_pid| *new_pid != task.project_id)
@@ -936,7 +953,11 @@ pub async fn update(
     if b.repeat_rule.as_ref().is_some_and(Option::is_some) && new_due_date.is_none() {
         return Err(ApiError::bad_request("repeating tasks require a due_date"));
     }
+    if b.due_time.as_ref().is_some_and(Option::is_some) && new_due_date.is_none() {
+        return Err(ApiError::bad_request("due_time requires a due_date"));
+    }
     if new_due_date.is_none() {
+        new_due_time = None;
         new_repeat_rule = None;
         new_repeat_anchor = None;
     } else if new_repeat_rule.is_some() {

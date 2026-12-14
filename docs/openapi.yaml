@@ -596,6 +596,7 @@ components:
           - 'null'
           format: date
         due_time:
+          description: Requires due_date.
           type:
           - string
           - 'null'
@@ -679,11 +680,11 @@ components:
           format: date
           description: Send null to clear.
         due_time:
+          description: Requires a due_date (existing or in the same request). Clearing due_date also clears due_time. Send null to clear.
           type:
           - string
           - 'null'
           pattern: "^([01]\\d|2[0-3]):[0-5]\\d$"
-          description: Send null to clear.
         deadline:
           type:
           - string

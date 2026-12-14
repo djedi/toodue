@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 use crate::auth::AuthUser;
 use crate::error::{ApiError, ApiResult};
 use crate::models::Task;
-use crate::routes::projects::{project_json, require_member};
+use crate::routes::projects::{project_json, require_member, require_valid_parent};
 use crate::routes::tasks::TASK_COLS;
 use crate::AppState;
 
@@ -248,12 +248,13 @@ pub async fn import_template(
     Json(b): Json<ImportTemplate>,
 ) -> ApiResult<Json<Value>> {
     if let Some(parent_id) = b.parent_id {
-        require_member(&st.db.pool, user.id, parent_id).await?;
+        require_valid_parent(&st.db.pool, user.id, parent_id).await?;
     }
     let template = load_template(&st, user.id, &id).await?;
     let project_name = normalize_template_name(b.name.as_deref().unwrap_or(&template.name))
         .ok_or_else(|| ApiError::bad_request("project name is required"))?;
 
+    let mut tx = st.db.pool.begin().await?;
     let (project_id,): (i64,) = sqlx::query_as(&*crate::db::sql(
         "INSERT INTO projects (name, color, parent_id, owner_id, sort_order) VALUES (?, ?, ?, ?, (SELECT COALESCE(MAX(sort_order), 0) + 1 FROM projects)) RETURNING id",
     ))
@@ -261,23 +262,23 @@ pub async fn import_template(
     .bind(&template.color)
     .bind(b.parent_id)
     .bind(user.id)
-    .fetch_one(&st.db.pool)
+    .fetch_one(&mut *tx)
     .await?;
     sqlx::query(&*crate::db::sql(
         "INSERT INTO project_members (project_id, user_id, role) VALUES (?, ?, 'owner')",
     ))
     .bind(project_id)
     .bind(user.id)
-    .execute(&st.db.pool)
+    .execute(&mut *tx)
     .await?;
 
     let mut created_task_ids: Vec<i64> = Vec::with_capacity(template.tasks.len());
-    for task in &template.tasks {
+    for (idx, task) in template.tasks.iter().enumerate() {
         let parent_id = task
             .parent_index
             .and_then(|i| created_task_ids.get(i).copied());
         let (task_id,): (i64,) = sqlx::query_as(&*crate::db::sql(
-            "INSERT INTO tasks (project_id, parent_id, creator_id, name, description, due_date, due_time, deadline, priority, sort_order) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, (SELECT COALESCE(MAX(sort_order), 0) + 1 FROM tasks WHERE project_id = ?)) RETURNING id",
+            "INSERT INTO tasks (project_id, parent_id, creator_id, name, description, due_date, due_time, deadline, priority, sort_order) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
         ))
         .bind(project_id)
         .bind(parent_id)
@@ -288,11 +289,12 @@ pub async fn import_template(
         .bind(&task.due_time)
         .bind(&task.deadline)
         .bind(task.priority.clamp(1, 4))
-        .bind(project_id)
-        .fetch_one(&st.db.pool)
+        .bind((idx + 1) as i64)
+        .fetch_one(&mut *tx)
         .await?;
         created_task_ids.push(task_id);
     }
+    tx.commit().await?;
 
     let project = project_json(&st.db.pool, project_id).await?;
     st.hub
@@ -302,6 +304,7 @@ pub async fn import_template(
         "tasks.refresh",
         json!({ "project_id": project_id }),
     );
+    crate::gcal::spawn_project_sync(&st, project_id);
     Ok(Json(
         json!({ "project": project, "task_count": created_task_ids.len() }),
     ))

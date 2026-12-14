@@ -125,8 +125,28 @@
     return s;
   }
 
+  function cleanupDragListeners() {
+    window.removeEventListener('pointermove', onMove);
+    window.removeEventListener('pointerup', endDrag);
+    window.removeEventListener('pointercancel', cancelDrag);
+  }
+
+  function cancelDrag() {
+    cleanupDragListeners();
+    drag = null;
+  }
+
+  $effect(() => cleanupDragListeners);
+
+  function onkeydown(e) {
+    if (e.key !== 'Escape') return;
+    if (bulkShareOpen) closeBulkShare();
+    else if (templatesOpen) templatesOpen = false;
+  }
+
   function startDrag(e, row) {
     e.preventDefault();
+    cleanupDragListeners();
     drag = {
       id: row.p.id,
       subtree: subtreeIds(row.p.id),
@@ -136,6 +156,7 @@
     };
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', endDrag, { once: true });
+    window.addEventListener('pointercancel', cancelDrag, { once: true });
     onMove(e);
   }
 
@@ -172,7 +193,7 @@
   }
 
   async function endDrag() {
-    window.removeEventListener('pointermove', onMove);
+    cleanupDragListeners();
     const d = drag;
     drag = null;
     if (!d?.indicator) return;
@@ -201,6 +222,8 @@
     await reorderProjects(items);
   }
 </script>
+
+<svelte:window {onkeydown} />
 
 <header class="mb-4 flex items-center justify-between">
   <h1 class="text-2xl font-bold tracking-tight">Projects</h1>
@@ -247,10 +270,15 @@
     role="presentation"
     onclick={(e) => e.target === e.currentTarget && (templatesOpen = false)}
   >
-    <div class="w-full rounded-t-2xl bg-white p-5 shadow-xl sm:max-w-lg sm:rounded-2xl dark:bg-zinc-900">
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="templates-dialog-title"
+      class="max-h-[90dvh] w-full overflow-y-auto rounded-t-2xl bg-white p-5 shadow-xl sm:max-w-lg sm:rounded-2xl dark:bg-zinc-900"
+    >
       <div class="flex items-center justify-between">
         <div>
-          <h2 class="text-lg font-semibold">Templates</h2>
+          <h2 id="templates-dialog-title" class="text-lg font-semibold">Templates</h2>
           <p class="text-xs text-zinc-400">Start with a reusable project setup.</p>
         </div>
         <button type="button" aria-label="Close" onclick={() => (templatesOpen = false)} class="p-1 text-zinc-400 hover:text-zinc-600">
@@ -303,13 +331,16 @@
     role="presentation"
     onclick={(e) => e.target === e.currentTarget && closeBulkShare()}
   >
-    <form
-      onsubmit={submitBulkShare}
-      class="w-full rounded-t-2xl bg-white p-5 shadow-xl sm:max-w-md sm:rounded-2xl dark:bg-zinc-900"
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="bulk-share-title"
+      class="max-h-[90dvh] w-full overflow-y-auto rounded-t-2xl bg-white p-5 shadow-xl sm:max-w-md sm:rounded-2xl dark:bg-zinc-900"
     >
+    <form onsubmit={submitBulkShare}>
       <div class="flex items-center justify-between">
         <div>
-          <h2 class="text-lg font-semibold">Share projects</h2>
+          <h2 id="bulk-share-title" class="text-lg font-semibold">Share projects</h2>
           <p class="text-xs text-zinc-400">Choose projects and invite someone by email.</p>
         </div>
         <button type="button" aria-label="Close" onclick={closeBulkShare} class="p-1 text-zinc-400 hover:text-zinc-600">
@@ -368,9 +399,10 @@
         disabled={!bulkEmail.trim() || selectedCount === 0 || bulkBusy}
         class="mt-4 flex w-full items-center justify-center gap-2 rounded-lg bg-brand-600 px-3 py-2.5 text-sm font-semibold text-white disabled:opacity-40"
       >
-        <UserPlus size={16} /> {bulkBusy ? 'Sharing…' : `Share ${selectedCount || ''} projects`}
+        <UserPlus size={16} /> {bulkBusy ? 'Sharing…' : `Share ${selectedCount || ''} ${selectedCount === 1 ? 'project' : 'projects'}`}
       </button>
     </form>
+    </div>
   </div>
 {/if}
 

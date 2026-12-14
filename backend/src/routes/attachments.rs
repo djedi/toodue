@@ -1,8 +1,39 @@
 use axum::extract::{Multipart, Path, State};
-use axum::http::header;
+use axum::http::{header, HeaderValue};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::{json, Value};
+
+fn sanitize_mime(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 255
+        || HeaderValue::from_str(trimmed).is_err()
+    {
+        return "application/octet-stream".into();
+    }
+    trimmed.to_string()
+}
+
+fn safe_download_mime(mime: &str) -> HeaderValue {
+    let base = mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    let dangerous = matches!(
+        base.as_str(),
+        "text/html"
+            | "application/xhtml+xml"
+            | "image/svg+xml"
+            | "text/javascript"
+            | "application/javascript"
+            | "application/x-javascript"
+            | "text/xml"
+            | "application/xml"
+    );
+    if dangerous {
+        return HeaderValue::from_static("application/octet-stream");
+    }
+    HeaderValue::from_str(mime)
+        .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"))
+}
 
 use crate::auth::{random_token, AuthUser};
 use crate::error::{ApiError, ApiResult};
@@ -66,10 +97,11 @@ pub async fn upload(
             continue;
         }
         let filename = field.file_name().unwrap_or("file").to_string();
-        let mime = field
-            .content_type()
-            .unwrap_or("application/octet-stream")
-            .to_string();
+        let mime = sanitize_mime(
+            field
+                .content_type()
+                .unwrap_or("application/octet-stream"),
+        );
         let data = field
             .bytes()
             .await
@@ -127,18 +159,24 @@ pub async fn download(
         .await
         .map_err(|_| ApiError::not_found())?;
 
-    let safe_name: String = attachment
+    let mut safe_name: String = attachment
         .filename
         .chars()
         .filter(|c| c.is_ascii_graphic() || *c == ' ')
         .filter(|c| *c != '"' && *c != '\\')
         .collect();
+    if safe_name.trim().is_empty() {
+        safe_name = "attachment".into();
+    }
+    let disposition = HeaderValue::from_str(&format!("attachment; filename=\"{safe_name}\""))
+        .unwrap_or_else(|_| HeaderValue::from_static("attachment; filename=\"attachment\""));
     Ok((
         [
-            (header::CONTENT_TYPE, attachment.mime.clone()),
+            (header::CONTENT_TYPE, safe_download_mime(&attachment.mime)),
+            (header::CONTENT_DISPOSITION, disposition),
             (
-                header::CONTENT_DISPOSITION,
-                format!("attachment; filename=\"{safe_name}\""),
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
             ),
         ],
         bytes,

@@ -101,7 +101,11 @@ export function parseNatural(input, today = todayStr()) {
   }
 
   if (/^\d{4}-\d{2}-\d{2}$/.test(s)) {
-    return Number.isNaN(parseDateStr(s).getTime()) ? null : s;
+    // Check the parts directly: Date rolls Feb 31 into March and maps years 0-99 to 1900s.
+    const [y, m, d] = s.split('-').map(Number);
+    const leap = (y % 4 === 0 && y % 100 !== 0) || y % 400 === 0;
+    const days = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][m - 1];
+    return m >= 1 && m <= 12 && d >= 1 && d <= days ? s : null;
   }
 
   // "7/20" or "7/20/2026".

@@ -8,8 +8,12 @@ use sqlx::AnyPool;
 
 use crate::auth::AuthUser;
 use crate::error::{ApiError, ApiResult};
+use crate::events::project_recipients;
 use crate::routes::projects::project_json;
 use crate::AppState;
+
+const MAX_IMPORT_CSV_FILES: usize = 500;
+const MAX_IMPORT_UNCOMPRESSED_BYTES: u64 = 50 * 1024 * 1024;
 
 const MONTHS: [&str; 12] = [
     "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
@@ -191,8 +195,9 @@ pub async fn backup(
         let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|_| {
             ApiError::bad_request("that doesn't look like a compatible task backup (.zip)")
         })?;
+        let mut total_uncompressed = 0u64;
         for i in 0..archive.len() {
-            let mut file = archive
+            let file = archive
                 .by_index(i)
                 .map_err(|_| ApiError::bad_request("corrupt zip entry"))?;
             // Decode names as UTF-8 ourselves: emoji-heavy project names
@@ -201,8 +206,19 @@ pub async fn backup(
             if file.is_dir() || !filename.to_lowercase().ends_with(".csv") {
                 continue;
             }
-            let mut content = String::new();
-            file.read_to_string(&mut content)
+            if csv_files.len() >= MAX_IMPORT_CSV_FILES {
+                return Err(ApiError::bad_request("backup contains too many CSV files"));
+            }
+            let remaining = MAX_IMPORT_UNCOMPRESSED_BYTES.saturating_sub(total_uncompressed);
+            let mut buf = Vec::new();
+            file.take(remaining + 1)
+                .read_to_end(&mut buf)
+                .map_err(|_| ApiError::bad_request("could not read zip entry"))?;
+            if buf.len() as u64 > remaining {
+                return Err(ApiError::bad_request("backup archive is too large when decompressed"));
+            }
+            total_uncompressed += buf.len() as u64;
+            let content = String::from_utf8(buf)
                 .map_err(|_| ApiError::bad_request("zip entry is not valid UTF-8 CSV"))?;
             csv_files.push((filename, content));
         }
@@ -243,9 +259,9 @@ pub async fn backup(
                 .await?;
         touched_projects.push(project_id);
 
-        let mut sort_order: i64 = sqlx::query_as::<_, (i64,)>(
+        let mut sort_order: i64 = sqlx::query_as::<_, (i64,)>(&*crate::db::sql(
             "SELECT COALESCE(MAX(sort_order), 0) FROM tasks WHERE project_id = ?",
-        )
+        ))
         .bind(project_id)
         .fetch_one(&st.db.pool)
         .await?
@@ -320,12 +336,17 @@ pub async fn backup(
 
     touched_projects.sort_unstable();
     touched_projects.dedup();
+    let mut all_recipients = vec![user.id];
     for pid in &touched_projects {
+        let recipients = project_recipients(&st.db.pool, *pid).await;
+        all_recipients.extend(recipients.iter().copied());
         if let Ok(v) = project_json(&st.db.pool, *pid).await {
-            st.hub.publish(vec![user.id], "project.upsert", v);
+            st.hub.publish(recipients, "project.upsert", v);
         }
     }
-    st.hub.publish(vec![user.id], "tasks.refresh", json!({}));
+    all_recipients.sort_unstable();
+    all_recipients.dedup();
+    st.hub.publish(all_recipients, "tasks.refresh", json!({}));
     crate::gcal::spawn_full_sync(&st, user.id);
 
     Ok(Json(json!({

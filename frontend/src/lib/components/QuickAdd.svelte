@@ -126,11 +126,14 @@
   role="presentation"
   onclick={(e) => e.target === e.currentTarget && close()}
 >
-  <form
-    onsubmit={submit}
+  <div
+    role="dialog"
+    aria-modal="true"
+    aria-label="New task"
     class="composer relative max-h-[85dvh] overflow-y-auto w-full rounded-t-2xl bg-white shadow-xl sm:max-w-xl sm:rounded-2xl dark:bg-zinc-900"
     style="padding-bottom: max(1rem, env(safe-area-inset-bottom))"
   >
+  <form onsubmit={submit}>
     <div class="composer-heading">
       <span class="composer-eyebrow">New task</span>
       <button type="button" aria-label="Close" onclick={close} class="close-button"><X size={18} /></button>
@@ -257,6 +260,7 @@
       </button>
     </div>
   </form>
+  </div>
 </div>
 
 {#if pickerFor === 'due'}
@@ -266,6 +270,7 @@
     onselect={(d, t) => {
       due_date = d ?? '';
       due_time = t ?? '';
+      if (!due_date) repeat_rule = '';
     }}
     onclose={() => (pickerFor = null)}
   />

@@ -33,6 +33,14 @@
   const needsOptIn = $derived(requested.some((s) => s.requiresOptIn && !chosen.includes(s.id)));
   const isSowahabit = $derived(info?.scopes.includes('sowahabit_tasks'));
 
+  function clientHost(uri) {
+    try {
+      return new URL(uri).host;
+    } catch {
+      return '';
+    }
+  }
+
   function toggle(id) {
     chosen = chosen.includes(id) ? chosen.filter((s) => s !== id) : [...chosen, id];
   }
@@ -116,14 +124,14 @@
             <h1 class="text-base leading-snug font-semibold">
               <span class="break-words">{info.client_name}</span> wants to access your TooDue account
             </h1>
-            {#if info.client_uri}
+            {#if info.client_uri && clientHost(info.client_uri)}
               <a
                 href={info.client_uri}
                 target="_blank"
                 rel="noopener noreferrer"
                 class="inline-flex items-center gap-1 text-xs text-zinc-400 hover:underline"
               >
-                {new URL(info.client_uri).host}
+                {clientHost(info.client_uri)}
                 <ExternalLink size={11} />
               </a>
             {/if}

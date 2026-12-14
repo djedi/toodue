@@ -1,7 +1,7 @@
 <script>
   import { untrack } from 'svelte';
   import { ui, data, navigate, inboxProject } from '../state.svelte.js';
-  import { todayStr } from '../dates.js';
+  import { currentDay } from '../today.svelte.js';
   import { Inbox, CalendarCheck, CalendarDays, LayoutGrid } from '@lucide/svelte';
   import { nativeTabsEnabled, NativeTabs, watchOverlays } from '../nativeTabs.js';
 
@@ -15,7 +15,7 @@
 
   const counts = $derived({
     inbox: data.tasks.filter((t) => t.project_id === inboxProject()?.id && !t.completed_at).length,
-    today: data.tasks.filter((t) => t.due_date && t.due_date <= todayStr() && !t.completed_at)
+    today: data.tasks.filter((t) => t.due_date && t.due_date <= currentDay() && !t.completed_at)
       .length
   });
 

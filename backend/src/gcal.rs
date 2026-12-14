@@ -13,7 +13,7 @@ use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Redirect;
 use axum::Json;
-use chrono::{Duration, NaiveDate, NaiveDateTime, Utc};
+use chrono::{DateTime, Duration, NaiveDate, NaiveDateTime, Utc};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -159,10 +159,16 @@ pub async fn callback(
         ])
         .send()
         .await
-        .map_err(|e| ApiError::internal(format!("Google token exchange failed: {e}")))?
+        .map_err(|e| {
+            tracing::error!("Google token exchange failed: {e}");
+            ApiError::internal("Google token exchange failed")
+        })?
         .json()
         .await
-        .map_err(|e| ApiError::internal(format!("Google token exchange failed: {e}")))?;
+        .map_err(|e| {
+            tracing::error!("Google token exchange parse failed: {e}");
+            ApiError::internal("Google token exchange failed")
+        })?;
 
     let access = resp["access_token"]
         .as_str()
@@ -179,7 +185,7 @@ pub async fn callback(
     }
     let expires_at = iso_in(resp["expires_in"].as_i64().unwrap_or(3600) - 60);
 
-    // Reconnecting: clean up the previous calendar and channel first.
+    // Reconnecting: clean up the previous calendar, channel, and stale event mappings first.
     let _ = teardown(&st, user_id).await;
 
     let primary: Value = st
@@ -188,10 +194,16 @@ pub async fn callback(
         .bearer_auth(&access)
         .send()
         .await
-        .map_err(|e| ApiError::internal(format!("Google Calendar unreachable: {e}")))?
+        .map_err(|e| {
+            tracing::error!("Google Calendar unreachable: {e}");
+            ApiError::internal("Google Calendar unreachable")
+        })?
         .json()
         .await
-        .map_err(|e| ApiError::internal(format!("Google Calendar unreachable: {e}")))?;
+        .map_err(|e| {
+            tracing::error!("Google Calendar primary parse failed: {e}");
+            ApiError::internal("Google Calendar unreachable")
+        })?;
     let tz = primary["timeZone"].as_str().unwrap_or("UTC").to_string();
 
     let cal: Value = st
@@ -201,15 +213,31 @@ pub async fn callback(
         .json(&json!({ "summary": "TooDue", "timeZone": tz }))
         .send()
         .await
-        .map_err(|e| ApiError::internal(format!("could not create calendar: {e}")))?
+        .map_err(|e| {
+            tracing::error!("could not create Google calendar: {e}");
+            ApiError::internal("could not create Google calendar")
+        })?
         .json()
         .await
-        .map_err(|e| ApiError::internal(format!("could not create calendar: {e}")))?;
+        .map_err(|e| {
+            tracing::error!("could not parse created Google calendar: {e}");
+            ApiError::internal("could not create Google calendar")
+        })?;
     let calendar_id = cal["id"]
         .as_str()
-        .ok_or_else(|| ApiError::internal(format!("could not create calendar: {cal}")))?
+        .ok_or_else(|| {
+            tracing::error!("Google calendar creation returned no id: {cal}");
+            ApiError::internal("could not create Google calendar")
+        })?
         .to_string();
 
+    // Switch to the new calendar and forget the old calendar's event mappings together, only
+    // once the new calendar exists: a failed reconnect leaves the old setup intact.
+    let mut tx = st.db.pool.begin().await?;
+    sqlx::query(&*crate::db::sql("DELETE FROM gcal_events WHERE user_id = ?"))
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
     sqlx::query(&*crate::db::sql(
         "INSERT INTO google_accounts (user_id, access_token, refresh_token, token_expires_at, calendar_id, time_zone) \
          VALUES (?, ?, ?, ?, ?, ?) \
@@ -225,8 +253,9 @@ pub async fn callback(
     .bind(&expires_at)
     .bind(&calendar_id)
     .bind(&tz)
-    .execute(&st.db.pool)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
 
     let st2 = st.clone();
     tokio::spawn(async move {
@@ -721,18 +750,27 @@ pub async fn webhook(State(st): State<AppState>, headers: HeaderMap) -> StatusCo
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_string();
-    if channel.is_empty() || resource_state == "sync" {
+    let resource_id = headers
+        .get("x-goog-resource-id")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    // Only real change notifications ("exists"/"not_exists") trigger a sync.
+    if channel.is_empty() || !matches!(resource_state.as_str(), "exists" | "not_exists") {
         return StatusCode::OK;
     }
-    let row: Option<(i64,)> = sqlx::query_as(&*crate::db::sql(
-        "SELECT user_id FROM google_accounts WHERE channel_id = ?",
+    let row: Option<(i64, Option<String>)> = sqlx::query_as(&*crate::db::sql(
+        "SELECT user_id, resource_id FROM google_accounts WHERE channel_id = ?",
     ))
     .bind(&channel)
     .fetch_optional(&st.db.pool)
     .await
     .ok()
     .flatten();
-    if let Some((user_id,)) = row {
+    if let Some((user_id, expected_resource)) = row {
+        if expected_resource.as_deref().is_none_or(|e| e.is_empty() || e != resource_id) {
+            return StatusCode::OK;
+        }
         let st = st.clone();
         tokio::spawn(async move {
             if let Err(e) = incremental_sync(&st, user_id).await {
@@ -844,13 +882,15 @@ async fn apply_event(st: &AppState, user_id: i64, ev: &Value) -> GRes<()> {
     }
 
     let (new_date, new_time) = if let Some(d) = ev["start"]["date"].as_str() {
-        (Some(d.to_string()), None)
-    } else if let Some(dt) = ev["start"]["dateTime"].as_str() {
-        if dt.len() < 16 {
+        let Ok(date) = NaiveDate::parse_from_str(d, "%Y-%m-%d") else {
             return Ok(());
-        }
-        // Take the wall-clock part; events live in the user's own timezone.
-        (Some(dt[..10].to_string()), Some(dt[11..16].to_string()))
+        };
+        (Some(date.format("%Y-%m-%d").to_string()), None)
+    } else if let Some(dt) = ev["start"]["dateTime"].as_str() {
+        let Some((date, time)) = parse_event_datetime(dt) else {
+            return Ok(());
+        };
+        (Some(date), Some(time))
     } else {
         return Ok(());
     };
@@ -914,5 +954,35 @@ pub async fn renew_channels(st: &AppState) {
                 tracing::warn!("gcal sync token for user {user_id}: {e}");
             }
         }
+    }
+}
+
+/// Google sends RFC 3339 timestamps. Keep the wall-clock date and time in the event's own offset:
+/// events live in the user's own timezone. Anything that doesn't parse whole is rejected.
+fn parse_event_datetime(dt: &str) -> Option<(String, String)> {
+    // Events created with a separate `timeZone` may carry a bare local timestamp instead.
+    let local = match DateTime::parse_from_rfc3339(dt) {
+        Ok(t) => t.naive_local(),
+        Err(_) => NaiveDateTime::parse_from_str(dt, "%Y-%m-%dT%H:%M:%S%.f").ok()?,
+    };
+    Some((local.format("%Y-%m-%d").to_string(), local.format("%H:%M").to_string()))
+}
+
+#[cfg(test)]
+mod event_datetime_tests {
+    use super::parse_event_datetime;
+
+    #[test]
+    fn keeps_wall_clock_and_rejects_garbage() {
+        assert_eq!(
+            parse_event_datetime("2026-12-14T09:30:00-07:00"),
+            Some(("2026-12-14".into(), "09:30".into()))
+        );
+        assert_eq!(parse_event_datetime("2026-12-14X09:30garbage"), None);
+        assert_eq!(
+            parse_event_datetime("2026-12-14T09:30:00"),
+            Some(("2026-12-14".into(), "09:30".into()))
+        );
+        assert_eq!(parse_event_datetime("2026-12-14T09:30"), None);
     }
 }

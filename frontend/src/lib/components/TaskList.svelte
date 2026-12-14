@@ -3,7 +3,10 @@
 
   let { tasks = [], showProject = false, nest = false } = $props();
 
-  const parents = $derived(nest ? tasks.filter((t) => !t.parent_id) : tasks);
+  const ids = $derived(new Set(tasks.map((t) => t.id)));
+  const parents = $derived(
+    nest ? tasks.filter((t) => !t.parent_id || !ids.has(t.parent_id)) : tasks
+  );
 
   function childrenOf(id) {
     return tasks.filter((t) => t.parent_id === id);

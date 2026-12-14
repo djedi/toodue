@@ -98,9 +98,14 @@
   role="presentation"
   onclick={(e) => e.target === e.currentTarget && onclose()}
 >
-  <div class="w-full rounded-t-2xl bg-white p-5 shadow-xl sm:max-w-md sm:rounded-2xl dark:bg-zinc-900">
+  <div
+    role="dialog"
+    aria-modal="true"
+    aria-labelledby="project-dialog-title"
+    class="w-full rounded-t-2xl bg-white p-5 shadow-xl sm:max-w-md sm:rounded-2xl dark:bg-zinc-900"
+  >
     <div class="flex items-center justify-between">
-      <h2 class="text-lg font-semibold">Project settings</h2>
+      <h2 id="project-dialog-title" class="text-lg font-semibold">Project settings</h2>
       <button aria-label="Close" onclick={onclose} class="p-1 text-zinc-400 hover:text-zinc-600">
         <X size={18} />
       </button>

@@ -259,7 +259,78 @@ pub struct SessionBody {
 
 type SessionResponse = (AppendHeaders<[(HeaderName, String); 1]>, Json<SessionBody>);
 
-async fn start_session(st: &AppState, user_id: i64, native: bool) -> ApiResult<SessionResponse> {
+fn is_https(headers: &HeaderMap) -> bool {
+    if let Some(url) = std::env::var("PUBLIC_URL").ok().filter(|s| !s.is_empty()) {
+        return url.starts_with("https://");
+    }
+    headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(',').next())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("https"))
+}
+
+fn session_cookie(token: &str, max_age: i64, secure: bool) -> String {
+    let secure_attr = if secure { "; Secure" } else { "" };
+    format!("{COOKIE_NAME}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age}{secure_attr}")
+}
+
+// Argon2 is memory-hungry; cap how many hashes run at once so a burst of logins can't exhaust RAM.
+static ARGON2_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+
+async fn hash_password(password: String) -> ApiResult<String> {
+    let slot = ARGON2_SLOTS
+        .acquire()
+        .await
+        .map_err(|_| ApiError::internal("could not hash password"))?;
+    tokio::task::spawn_blocking(move || {
+        // Held until the hash finishes, even if the request is cancelled meanwhile.
+        let _slot = slot;
+        let salt = SaltString::generate(&mut OsRng);
+        Argon2::default()
+            .hash_password(password.as_bytes(), &salt)
+            .map(|h| h.to_string())
+            .map_err(|_| ApiError::internal("could not hash password"))
+    })
+    .await
+    .map_err(|_| ApiError::internal("could not hash password"))?
+}
+
+async fn verify_password(password: String, hash: String, invalid_msg: &'static str) -> ApiResult<()> {
+    let slot = ARGON2_SLOTS
+        .acquire()
+        .await
+        .map_err(|_| ApiError::internal("internal error"))?;
+    tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        let parsed =
+            PasswordHash::new(&hash).map_err(|_| ApiError::internal("corrupt password hash"))?;
+        Argon2::default()
+            .verify_password(password.as_bytes(), &parsed)
+            .map_err(|_| ApiError::bad_request(invalid_msg))
+    })
+    .await
+    .map_err(|_| ApiError::internal("internal error"))?
+}
+
+pub async fn cleanup_sessions(st: &AppState) {
+    if let Err(e) = sqlx::query(&*crate::db::sql(
+        "DELETE FROM sessions WHERE expires_at <= ?",
+    ))
+    .bind(now_iso())
+    .execute(&st.db.pool)
+    .await
+    {
+        tracing::warn!("session cleanup failed: {e}");
+    }
+}
+
+async fn start_session(
+    st: &AppState,
+    user_id: i64,
+    native: bool,
+    secure: bool,
+) -> ApiResult<SessionResponse> {
     let token = random_token();
     let expires = (Utc::now() + Duration::days(SESSION_DAYS))
         .format("%Y-%m-%dT%H:%M:%S%.3fZ")
@@ -278,10 +349,7 @@ async fn start_session(st: &AppState, user_id: i64, native: bool) -> ApiResult<S
     .bind(user_id)
     .fetch_one(&st.db.pool)
     .await?;
-    let cookie = format!(
-        "{COOKIE_NAME}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={}",
-        SESSION_DAYS * 24 * 3600
-    );
+    let cookie = session_cookie(&token, SESSION_DAYS * 24 * 3600, secure);
     let session_token = native.then(|| token.clone());
     Ok((
         AppendHeaders([(header::SET_COOKIE, cookie)]),
@@ -327,37 +395,44 @@ pub async fn register(
         ));
     }
 
-    let salt = SaltString::generate(&mut OsRng);
-    let hash = Argon2::default()
-        .hash_password(b.password.as_bytes(), &salt)
-        .map_err(|_| ApiError::internal("could not hash password"))?
-        .to_string();
+    let hash = hash_password(b.password).await?;
 
-    let (user_id,): (i64,) = sqlx::query_as(&*crate::db::sql(
+    let mut tx = st.db.pool.begin().await?;
+    let inserted: Result<(i64,), sqlx::Error> = sqlx::query_as(&*crate::db::sql(
         "INSERT INTO users (email, name, password_hash, ics_token) VALUES (?, ?, ?, ?) RETURNING id",
     ))
     .bind(&email)
     .bind(&name)
     .bind(&hash)
     .bind(random_token())
-    .fetch_one(&st.db.pool)
-    .await?;
+    .fetch_one(&mut *tx)
+    .await;
+    let (user_id,) = match inserted {
+        Ok(row) => row,
+        Err(sqlx::Error::Database(db_err)) if db_err.is_unique_violation() => {
+            return Err(ApiError::bad_request(
+                "an account with that email already exists",
+            ));
+        }
+        Err(e) => return Err(e.into()),
+    };
 
     let (project_id,): (i64,) = sqlx::query_as(&*crate::db::sql(
         "INSERT INTO projects (name, color, owner_id, is_inbox) VALUES ('Inbox', 'slate', ?, 1) RETURNING id",
     ))
     .bind(user_id)
-    .fetch_one(&st.db.pool)
+    .fetch_one(&mut *tx)
     .await?;
     sqlx::query(&*crate::db::sql(
         "INSERT INTO project_members (project_id, user_id, role) VALUES (?, ?, 'owner')",
     ))
     .bind(project_id)
     .bind(user_id)
-    .execute(&st.db.pool)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
 
-    start_session(&st, user_id, wants_native_session(&headers)).await
+    start_session(&st, user_id, wants_native_session(&headers), is_https(&headers)).await
 }
 
 #[derive(Deserialize)]
@@ -379,12 +454,8 @@ pub async fn login(
     .fetch_optional(&st.db.pool)
     .await?;
     let (user_id, hash) = row.ok_or_else(|| ApiError::bad_request("invalid email or password"))?;
-    let parsed =
-        PasswordHash::new(&hash).map_err(|_| ApiError::internal("corrupt password hash"))?;
-    Argon2::default()
-        .verify_password(b.password.as_bytes(), &parsed)
-        .map_err(|_| ApiError::bad_request("invalid email or password"))?;
-    start_session(&st, user_id, wants_native_session(&headers)).await
+    verify_password(b.password, hash, "invalid email or password").await?;
+    start_session(&st, user_id, wants_native_session(&headers), is_https(&headers)).await
 }
 
 pub async fn logout(
@@ -400,7 +471,7 @@ pub async fn logout(
             .execute(&st.db.pool)
             .await?;
     }
-    let cookie = format!("{COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0");
+    let cookie = session_cookie("", 0, is_https(&headers));
     Ok(AppendHeaders([(header::SET_COOKIE, cookie)]))
 }
 
@@ -417,6 +488,7 @@ pub struct DeleteAccountBody {
 /// The password is re-checked so a stolen session can't wipe an account.
 pub async fn delete_account(
     State(st): State<AppState>,
+    headers: HeaderMap,
     AuthUser(user): AuthUser,
     Json(b): Json<DeleteAccountBody>,
 ) -> ApiResult<AppendHeaders<[(HeaderName, String); 1]>> {
@@ -426,11 +498,7 @@ pub async fn delete_account(
     .bind(user.id)
     .fetch_one(&st.db.pool)
     .await?;
-    let parsed =
-        PasswordHash::new(&hash).map_err(|_| ApiError::internal("corrupt password hash"))?;
-    Argon2::default()
-        .verify_password(b.password.as_bytes(), &parsed)
-        .map_err(|_| ApiError::bad_request("incorrect password"))?;
+    verify_password(b.password, hash, "incorrect password").await?;
 
     crate::gcal::teardown_for_user(&st, user.id).await;
     let files = delete_user_data(&st.db.pool, user.id).await?;
@@ -438,8 +506,9 @@ pub async fn delete_account(
     for name in files {
         let _ = tokio::fs::remove_file(dir.join(name)).await;
     }
+    crate::gcal::spawn_orphan_cleanup(&st);
     tracing::info!("deleted account {}", user.id);
-    let cookie = format!("{COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0");
+    let cookie = session_cookie("", 0, is_https(&headers));
     Ok(AppendHeaders([(header::SET_COOKIE, cookie)]))
 }
 
