@@ -87,10 +87,8 @@ async fn main() {
         });
     }
 
-    // Compute the dummy hash for unknown-email logins now, so the first one isn't slower.
-    tokio::spawn(async {
-        let _ = auth::warm_up_dummy_hash().await;
-    });
+    // Compute the dummy hash for unknown-email logins before serving, so no login waits on it.
+    auth::warm_up_dummy_hash().await.expect("could not prepare password hashing");
 
     let app = router(state);
 
@@ -335,6 +333,12 @@ mod tests {
             ("GET", "/api/oauth/connections"),
             ("GET", "/api/google/status"),
             ("POST", "/api/google/disconnect"),
+            ("GET", "/api/google/connect"),
+            ("DELETE", "/api/api-keys/1"),
+            ("GET", "/api/oauth/requests/req"),
+            ("POST", "/api/oauth/requests/req"),
+            ("DELETE", "/api/oauth/connections/1"),
+            ("DELETE", "/api/auth/me"),
         ] {
             assert_eq!(status(&app, method, path, key).await, StatusCode::UNAUTHORIZED, "{method} {path}");
         }
@@ -347,5 +351,22 @@ mod tests {
         assert_eq!(status(&app, "GET", "/api/api-keys", cookie).await, StatusCode::OK);
         assert_eq!(status(&app, "GET", "/api/api-keys", native).await, StatusCode::OK);
         assert_eq!(status(&app, "POST", "/api/auth/link-token", native).await, StatusCode::OK);
+
+        // The native app's browser handoff: a one-use link token opens Google connect.
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/auth/link-token")
+            .header("authorization", "Bearer sess")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"path":"/google/connect"}"#))
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        let body = axum::body::to_bytes(res.into_body(), 4096).await.unwrap();
+        let token = serde_json::from_slice::<serde_json::Value>(&body).unwrap()["token"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let path = format!("/api/google/connect?link_token={token}");
+        assert_ne!(status(&app, "GET", &path, ("x-none", "1")).await, StatusCode::UNAUTHORIZED);
     }
 }

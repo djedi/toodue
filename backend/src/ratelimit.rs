@@ -53,16 +53,20 @@ pub fn allow(limit: &Limit, key: &str) -> bool {
                 now.duration_since(*start) < limit_window(name).unwrap_or(Duration::ZERO)
             });
         }
-        if map.len() >= MAX_KEYS {
-            return true;
-        }
     }
+    // Still full: untracked sources share one overflow budget per limit, so they stay metered.
+    let key = if !map.contains_key(&key) && map.len() >= MAX_KEYS {
+        (limit.name, "\u{0}overflow".to_string())
+    } else {
+        key
+    };
+    let max = if key.1 == "\u{0}overflow" { limit.max.saturating_mul(10) } else { limit.max };
     let entry = map.entry(key).or_insert((now, 0));
     if now.duration_since(entry.0) >= limit.window {
         *entry = (now, 0);
     }
     entry.1 += 1;
-    entry.1 <= limit.max
+    entry.1 <= max
 }
 
 fn limit_window(name: &str) -> Option<Duration> {
