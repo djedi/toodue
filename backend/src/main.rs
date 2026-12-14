@@ -321,6 +321,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn login_is_rate_limited_per_email() {
+        let app = router(state().await);
+        let email = format!("limit-{}@example.test", auth::random_token());
+        let mut statuses = Vec::new();
+        for _ in 0..11 {
+            let req = Request::builder()
+                .method("POST")
+                .uri("/api/auth/login")
+                .header("content-type", "application/json")
+                .body(Body::from(format!(r#"{{"email":"{}","password":"wrong"}}"#, email.to_uppercase())))
+                .unwrap();
+            statuses.push(app.clone().oneshot(req).await.unwrap().status());
+        }
+        // Ten wrong guesses are answered normally (emails are matched case-insensitively);
+        // the eleventh is refused before any password check.
+        assert!(statuses[..10].iter().all(|s| *s == StatusCode::BAD_REQUEST), "{statuses:?}");
+        assert_eq!(statuses[10], StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[tokio::test]
     async fn api_keys_are_refused_on_account_routes_but_work_on_resources() {
         let app = router(state().await);
         let key = ("authorization", "Bearer tdue_testkey");

@@ -25,13 +25,14 @@ pub const REGISTER_PER_IP: Limit = Limit { name: "register-ip", max: 10, window:
 pub const OAUTH_REGISTER_PER_IP: Limit =
     Limit { name: "oauth-register-ip", max: 20, window: Duration::from_secs(3600) };
 
-type Windows = HashMap<(&'static str, String), (Instant, u32)>;
+type Windows = HashMap<&'static str, HashMap<String, (Instant, u32)>>;
 
-/// Hard cap on tracked keys. Past it, finished windows are swept (at most every few seconds);
-/// if it's still full, new keys aren't tracked (fail open) so a flood of distinct sources can't
-/// exhaust memory or lock out everyone, while keys already being limited stay limited.
-const MAX_KEYS: usize = 100_000;
+/// Hard cap on tracked keys per limit, so one endpoint's flood can't crowd out another's. Past
+/// it, finished windows are swept (at most every few seconds); if the limit's table is still
+/// full, new keys share one overflow budget for that limit, so they stay metered.
+const MAX_KEYS_PER_LIMIT: usize = 50_000;
 const SWEEP_EVERY: Duration = Duration::from_secs(5);
+const OVERFLOW: &str = "\u{0}overflow";
 
 fn windows() -> &'static Mutex<Windows> {
     static WINDOWS: OnceLock<Mutex<Windows>> = OnceLock::new();
@@ -43,37 +44,26 @@ fn windows() -> &'static Mutex<Windows> {
 pub fn allow(limit: &Limit, key: &str) -> bool {
     static LAST_SWEEP: Mutex<Option<Instant>> = Mutex::new(None);
     let now = Instant::now();
-    let mut map = windows().lock().unwrap();
-    let key = (limit.name, key.to_string());
-    if !map.contains_key(&key) && map.len() >= MAX_KEYS {
+    let mut all = windows().lock().unwrap();
+    let table = all.entry(limit.name).or_default();
+    if !table.contains_key(key) && table.len() >= MAX_KEYS_PER_LIMIT {
         let mut last = LAST_SWEEP.lock().unwrap();
         if last.is_none_or(|t| now.duration_since(t) >= SWEEP_EVERY) {
             *last = Some(now);
-            map.retain(|(name, _), (start, _)| {
-                now.duration_since(*start) < limit_window(name).unwrap_or(Duration::ZERO)
-            });
+            table.retain(|_, (start, _)| now.duration_since(*start) < limit.window);
         }
     }
-    // Still full: untracked sources share one overflow budget per limit, so they stay metered.
-    let key = if !map.contains_key(&key) && map.len() >= MAX_KEYS {
-        (limit.name, "\u{0}overflow".to_string())
+    let (key, max) = if !table.contains_key(key) && table.len() >= MAX_KEYS_PER_LIMIT {
+        (OVERFLOW, limit.max.saturating_mul(10))
     } else {
-        key
+        (key, limit.max)
     };
-    let max = if key.1 == "\u{0}overflow" { limit.max.saturating_mul(10) } else { limit.max };
-    let entry = map.entry(key).or_insert((now, 0));
+    let entry = table.entry(key.to_string()).or_insert((now, 0));
     if now.duration_since(entry.0) >= limit.window {
         *entry = (now, 0);
     }
     entry.1 += 1;
     entry.1 <= max
-}
-
-fn limit_window(name: &str) -> Option<Duration> {
-    [&LOGIN_PER_IP, &LOGIN_PER_EMAIL, &REGISTER_PER_IP, &OAUTH_REGISTER_PER_IP]
-        .into_iter()
-        .find(|l| l.name == name)
-        .map(|l| l.window)
 }
 
 /// `allow`, as an API error for handlers.
@@ -82,6 +72,19 @@ pub fn check(limit: &Limit, key: &str) -> Result<(), ApiError> {
         Ok(())
     } else {
         Err(ApiError::too_many_requests())
+    }
+}
+
+/// IPv6 clients usually get a whole /64 and can rotate addresses within it, so they're
+/// limited per /64; IPv4 per address.
+fn source_key(ip: IpAddr) -> String {
+    match ip {
+        IpAddr::V6(v6) if v6.to_ipv4_mapped().is_none() => {
+            let s = v6.segments();
+            format!("{:x}:{:x}:{:x}:{:x}::/64", s[0], s[1], s[2], s[3])
+        }
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().unwrap().to_string(),
+        IpAddr::V4(v4) => v4.to_string(),
     }
 }
 
@@ -121,7 +124,7 @@ impl<S: Send + Sync> FromRequestParts<S> for ClientIp {
             .extensions
             .get::<ConnectInfo<SocketAddr>>()
             .map(|ConnectInfo(addr)| addr.ip());
-        let ip = forwarded.or(peer).map_or_else(|| "unknown".to_string(), |ip| ip.to_string());
+        let ip = forwarded.or(peer).map_or_else(|| "unknown".to_string(), source_key);
         Ok(ClientIp(ip))
     }
 }
@@ -138,5 +141,13 @@ mod tests {
         }
         assert!(!allow(&limit, "1.2.3.4"));
         assert!(allow(&limit, "5.6.7.8"));
+    }
+
+    #[test]
+    fn ipv6_sources_share_their_64() {
+        let a: IpAddr = "2001:db8:1:2:aaaa::1".parse().unwrap();
+        let b: IpAddr = "2001:db8:1:2:bbbb::9".parse().unwrap();
+        assert_eq!(source_key(a), source_key(b));
+        assert_eq!(source_key("::ffff:1.2.3.4".parse().unwrap()), "1.2.3.4");
     }
 }

@@ -1217,11 +1217,12 @@ pub async fn cleanup(st: &AppState) {
             tracing::warn!("oauth cleanup of {table} failed: {e}");
         }
     }
-    // Dynamically registered clients that never got a grant and have no pending request are
-    // abandoned after a day. Clients with grants (and the built-in rows) are kept.
+    // Clients registered dynamically (tdc_…) or from metadata documents (https://… client ids)
+    // that never got a grant and have no pending request are abandoned after a day. Clients
+    // with grants, and the built-in rows, are kept.
     let cutoff = iso_in(Duration::days(-1));
     if let Err(e) = sqlx::query(&*crate::db::sql(
-        "DELETE FROM oauth_clients WHERE substr(id, 1, 4) = 'tdc_' AND created_at < ? \
+        "DELETE FROM oauth_clients WHERE (substr(id, 1, 4) = 'tdc_' OR substr(id, 1, 8) = 'https://') AND created_at < ? \
          AND id NOT IN (SELECT client_id FROM oauth_grants) \
          AND id NOT IN (SELECT client_id FROM oauth_requests)",
     ))

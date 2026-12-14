@@ -65,7 +65,7 @@ Tools call the same handlers as the app, so membership checks, validation, real-
 | `POST /oauth/token`                              | `authorization_code`, `refresh_token` (rotating).            |
 | `POST /oauth/revoke`                             | RFC 7009.                                                    |
 
-App-only (session cookie) endpoints backing the UI: `GET/POST /api/oauth/requests/:id` (consent), `GET /api/oauth/connections`, `DELETE /api/oauth/connections/:id`, `GET /api/mcp/info`.
+App endpoints backing the UI, which need a signed-in session (web cookie or the native app's session token; not an API key): `GET/POST /api/oauth/requests/:id` (consent), `GET /api/oauth/connections`, `DELETE /api/oauth/connections/:id`. `GET /api/mcp/info` is public.
 
 Tokens: access tokens (`tdue_at_…`) last 1 hour; refresh tokens (`tdue_rt_…`) last 90 days and rotate on use. Only SHA-256 hashes are stored. OAuth tokens are accepted only at `/mcp`. Set `PUBLIC_URL` in production so metadata URLs are correct behind a proxy (otherwise they're derived from `X-Forwarded-Proto`/`X-Forwarded-Host`/`Host`).
 
@@ -120,7 +120,14 @@ curl -H "Authorization: Bearer $TOODUE_API_KEY" https://app.toodue.com/api/me
 
 See `openapi.yaml` for the canonical endpoints. The legacy `/api/ai/*` aliases remain for compatibility.
 
-API keys work for projects, tasks, comments, attachments, templates and `/api/me`. They can't manage the account: API keys (`/api/api-keys`), OAuth consent and connections (`/api/oauth/*`), calendar feeds and Google Calendar (`/api/me/calendar`, `/api/google/*`), link tokens (`/api/auth/link-token`) and account deletion (`DELETE /api/auth/me`) need a signed-in session and return `401` for an API key.
+API keys work for projects, tasks, comments, attachments, templates and `/api/me`. They can't manage the account. These need a signed-in session (web cookie or the native app's session token) and return `401` for an API key:
+
+- `GET/POST /api/api-keys`, `DELETE /api/api-keys/:id`
+- `GET/POST /api/oauth/requests/:id`, `GET /api/oauth/connections`, `DELETE /api/oauth/connections/:id`
+- `GET/POST /api/me/calendar`
+- `GET /api/google/status`, `GET /api/google/connect`, `POST /api/google/disconnect` (Google's own callback and webhook are verified separately)
+- `POST /api/auth/link-token`
+- `DELETE /api/auth/me`
 
 ## Local stdio MCP script (legacy)
 
