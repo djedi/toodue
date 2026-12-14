@@ -1,6 +1,9 @@
 const SNAPSHOT_KEY = 'toodue.offline.snapshot.v1';
 const QUEUE_KEY = 'toodue.offline.queue.v1';
 const TEMP_ID_KEY = 'toodue.offline.nextTempId.v1';
+// Temp id -> server id for creates acknowledged by a replay that hasn't finished yet, so a retry
+// can still resolve edits queued against the temporary id.
+const ID_MAP_KEY = 'toodue.offline.idMap.v1';
 
 function storageOrDefault(storage) {
   return storage ?? globalThis.localStorage;
@@ -38,6 +41,7 @@ export function clearOfflineState(storage) {
   s.removeItem(SNAPSHOT_KEY);
   s.removeItem(QUEUE_KEY);
   s.removeItem(TEMP_ID_KEY);
+  s.removeItem(ID_MAP_KEY);
 }
 
 export function loadQueue(storage) {
@@ -195,9 +199,11 @@ export function queueProjectPatch(id, body, storage) {
 
 export function queueProjectDelete(id, storage) {
   const queue = loadQueue(storage);
-  if (pendingCreate(queue, 'project.create', id)) {
+  if (pendingCreate(queue, 'project.create', id) && !hasOutsideReferences(queue, unsyncedSubtree(queue, id))) {
     saveQueue(dropUnsyncedProject(queue, id), storage);
   } else {
+    // Already sent, or other queued work moved into it: create it, then delete it for real so
+    // the server cascades exactly what is inside it at that point.
     push(queue, { type: 'project.delete', id });
     saveQueue(queue, storage);
   }
@@ -225,7 +231,7 @@ function dropTaskOps(queue, taskIds) {
 
 // Deleting a project that was never synced: its create, and everything queued inside it
 // (unsynced sub-projects, their tasks, edits to those), can never be replayed, so drop them all.
-function dropUnsyncedProject(queue, id) {
+function unsyncedSubtree(queue, id) {
   const projects = new Set([id]);
   let grew = true;
   while (grew) {
@@ -237,37 +243,29 @@ function dropUnsyncedProject(queue, id) {
       }
     }
   }
+  return projects;
+}
+
+// True when a synced task or project has been moved into the unsynced subtree: discarding the
+// subtree would leave that move pointing at an id that will never exist.
+function hasOutsideReferences(queue, projects) {
+  return queue.some(
+    (op) =>
+      (op.type === 'task.patch' && projects.has(op.body?.project_id)) ||
+      (op.type === 'project.patch' && !projects.has(op.id) && projects.has(op.body?.parent_id))
+  );
+}
+
+function dropUnsyncedProject(queue, id) {
+  const projects = unsyncedSubtree(queue, id);
   const tasks = new Set(
     queue.filter((op) => op.type === 'task.create' && projects.has(op.body?.project_id)).map((op) => op.tempId)
   );
-  return dropTaskOps(queue, tasks)
-    .filter((op) => {
-      if (op.type === 'project.create') return op.inFlight || !projects.has(op.tempId);
-      if (op.type === 'project.patch' || op.type === 'project.delete') return !projects.has(op.id);
-      return true;
-    })
-    .reduce(
-      (out, op) => {
-        // A synced task or project moved into the discarded project went away with it locally,
-        // so delete it on the server instead of moving it to an id that will never exist.
-        // Its later edits would hit a deleted row and stall replay, so they go too.
-        const kind = op.type.split('.')[0];
-        const gone = out.deleted[kind];
-        if ((op.type === 'task.patch' || op.type === 'task.delete') && gone.has(op.id)) return out;
-        if ((op.type === 'project.patch' || op.type === 'project.delete') && gone.has(op.id)) return out;
-        if (op.type === 'task.patch' && projects.has(op.body?.project_id)) {
-          gone.add(op.id);
-          out.ops.push({ type: 'task.delete', id: op.id, seq: op.seq });
-        } else if (op.type === 'project.patch' && projects.has(op.body?.parent_id)) {
-          gone.add(op.id);
-          out.ops.push({ type: 'project.delete', id: op.id, seq: op.seq });
-        } else {
-          out.ops.push(op);
-        }
-        return out;
-      },
-      { ops: [], deleted: { task: new Set(), project: new Set() } }
-    ).ops;
+  return dropTaskOps(queue, tasks).filter((op) => {
+    if (op.type === 'project.create') return op.inFlight || !projects.has(op.tempId);
+    if (op.type === 'project.patch' || op.type === 'project.delete') return !projects.has(op.id);
+    return true;
+  });
 }
 
 export function createOfflineProject(fields, { userId, now = new Date().toISOString(), tempId } = {}) {
@@ -374,9 +372,7 @@ export async function replayQueuedOperations(client, storage) {
   // The queue is shared by every open tab: only one may replay it at a time.
   const locks = storage ? null : globalThis.navigator?.locks;
   if (locks) {
-    return locks.request('toodue-offline-replay', { ifAvailable: true }, (lock) =>
-      lock ? replayLocked(client, storage) : { replayed: 0 }
-    );
+    return locks.request('toodue-offline-replay', () => replayLocked(client, storage));
   }
   return replayLocked(client, storage);
 }
@@ -384,11 +380,17 @@ export async function replayQueuedOperations(client, storage) {
 async function replayLocked(client, storage) {
   // Older queues have no sequence ids; give every op one so it can be acknowledged by identity.
   const initial = loadQueue(storage);
-  if (!initial.length) return { replayed: 0 };
+  if (!initial.length) {
+    // Another tab may have replayed it while we waited for the lock: still pick up its result.
+    storageOrDefault(storage).removeItem(ID_MAP_KEY);
+    await client.refresh?.();
+    return { replayed: 0 };
+  }
   // A flag left by an interrupted replay means that request may not have landed: send it again.
   saveQueue(initial.map(({ inFlight, ...op }) => (op.seq ? op : { ...op, seq: newSeq() })), storage);
 
-  const idMap = new Map();
+  const s = storageOrDefault(storage);
+  const idMap = new Map(safeJsonParse(s.getItem(ID_MAP_KEY), []));
   let replayed = 0;
   for (;;) {
     // Re-read each time: edits can be queued while a request is in flight.
@@ -408,9 +410,11 @@ async function replayLocked(client, storage) {
     replayed += 1;
     // Acknowledge against the current queue, keeping anything queued meanwhile, and persist
     // resolved server ids so a later failure doesn't leave dangling negative temp ids.
+    s.setItem(ID_MAP_KEY, JSON.stringify([...idMap]));
     const current = loadQueue(storage).filter((item) => item.seq !== op.seq);
     saveQueue(current.map((item) => remapQueuedOp(item, idMap)), storage);
   }
+  s.removeItem(ID_MAP_KEY);
   await client.refresh?.();
   return { replayed };
 }

@@ -278,11 +278,42 @@ test('moving an unsynced project under a later unsynced project queues the move 
   ]);
 });
 
-test('deleting an unsynced project deletes synced tasks moved into it, without later edits', () => {
+test('deleting an unsynced project that synced work moved into is created, then deleted', async () => {
   const storage = createMemoryStorage();
   queueProjectCreate(createOfflineProject({ name: 'Temp' }, { userId: 7, tempId: -50 }), storage);
   queueTaskPatch(12, { project_id: -50 }, storage);
-  queueTaskPatch(12, { name: 'Renamed' }, storage);
+  queueTaskPatch(12, { project_id: 3 }, storage); // moved back out before the delete
   queueProjectDelete(-50, storage);
-  assert.deepEqual(queued(storage), [{ type: 'task.delete', id: 12 }]);
+  const sent = [];
+  await replayQueuedOperations(
+    { request: async (method, path, body) => (sent.push([method, path, body]), { id: 60 }) },
+    storage
+  );
+  assert.deepEqual(sent, [
+    ['POST', '/projects', { name: 'Temp', color: 'slate' }],
+    ['PATCH', '/tasks/12', { project_id: 60 }],
+    ['PATCH', '/tasks/12', { project_id: 3 }],
+    ['DELETE', '/projects/60', undefined]
+  ]);
+});
+
+test('a retry resolves edits queued against a create acknowledged by an earlier failed replay', async () => {
+  const storage = createMemoryStorage();
+  queueTaskCreate(createOfflineTask({ project_id: 1, name: 'A' }, { userId: 7, tempId: -70 }), storage);
+  queueTaskPatch(5, { name: 'other' }, storage);
+  let calls = 0;
+  await assert.rejects(
+    replayQueuedOperations(
+      { request: async () => (++calls === 1 ? { id: 700 } : Promise.reject(new Error('offline'))) },
+      storage
+    ),
+    /offline/
+  );
+  queueTaskPatch(-70, { name: 'A2' }, storage); // the UI still shows the temp id
+  const sent = [];
+  await replayQueuedOperations({ request: async (m, path, body) => (sent.push([m, path, body]), {}) }, storage);
+  assert.deepEqual(sent, [
+    ['PATCH', '/tasks/5', { name: 'other' }],
+    ['PATCH', '/tasks/700', { name: 'A2' }]
+  ]);
 });

@@ -354,11 +354,34 @@ pub async fn remove(
         SELECT id FROM projects WHERE id = ? \
         UNION ALL \
         SELECT p.id FROM projects p JOIN sub ON p.parent_id = sub.id)";
-    let deleted_projects: Vec<(i64,)> =
-        sqlx::query_as(&*crate::db::sql(&format!("{cte} SELECT id FROM sub")))
+    let mut deleted_projects: Vec<(i64,)> =
+        sqlx::query_as(&*crate::db::sql(&format!("{cte} SELECT id FROM sub ORDER BY id")))
             .bind(id)
             .fetch_all(&mut *tx)
             .await?;
+    if st.db.kind == crate::db::DbKind::Postgres {
+        // Lock the subtree so nothing moves in or out until we commit: moving a row out needs
+        // its lock, and moving one in (project or task) takes a key-share lock on its new
+        // parent, which conflicts with ours. Re-read until the locked set is the whole subtree.
+        loop {
+            let ids: Vec<String> = deleted_projects.iter().map(|(p,)| p.to_string()).collect();
+            sqlx::query(&format!(
+                "SELECT id FROM projects WHERE id IN ({}) FOR UPDATE",
+                ids.join(",")
+            ))
+            .fetch_all(&mut *tx)
+            .await?;
+            let again: Vec<(i64,)> =
+                sqlx::query_as(&*crate::db::sql(&format!("{cte} SELECT id FROM sub ORDER BY id")))
+                    .bind(id)
+                    .fetch_all(&mut *tx)
+                    .await?;
+            if again == deleted_projects {
+                break;
+            }
+            deleted_projects = again;
+        }
+    }
     let member_rows: Vec<(i64, i64)> = sqlx::query_as(&*crate::db::sql(&format!(
         "{cte} SELECT m.project_id, m.user_id FROM project_members m JOIN sub ON sub.id = m.project_id"
     )))
@@ -377,7 +400,6 @@ pub async fn remove(
         .await?;
     // A child moved out of the subtree meanwhile survives the cascade: only announce the
     // projects that are really gone.
-    let mut deleted_projects = deleted_projects;
     let mut gone = Vec::with_capacity(deleted_projects.len());
     for (pid,) in deleted_projects.drain(..) {
         let still_there: Option<(i64,)> =
@@ -390,6 +412,7 @@ pub async fn remove(
         }
     }
     let deleted_projects = gone;
+    let deleted_ids: Vec<i64> = deleted_projects.iter().map(|(p,)| *p).collect();
     tx.commit().await?;
 
     if !files.is_empty() {
@@ -426,7 +449,7 @@ pub async fn remove(
         }
     }
     crate::gcal::spawn_orphan_cleanup(&st);
-    Ok(Json(json!({ "ok": true })))
+    Ok(Json(json!({ "ok": true, "deleted": deleted_ids })))
 }
 
 #[derive(Deserialize)]

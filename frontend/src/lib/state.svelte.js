@@ -873,14 +873,20 @@ export async function updateProject(id, fields) {
 }
 
 export async function deleteProject(id) {
+  let res;
   try {
-    await api.del(`/projects/${id}`);
+    res = await api.del(`/projects/${id}`);
   } catch (err) {
     if (!mutationOffline(err)) throw err;
     queueProjectDelete(id);
     offlineToast();
   }
-  dropProjectLocally(id, { cascade: true });
+  if (Array.isArray(res?.deleted)) {
+    // The server says exactly which projects went; a child moved away meanwhile survives.
+    for (const pid of res.deleted) dropProjectLocally(pid);
+  } else {
+    dropProjectLocally(id, { cascade: true });
+  }
   saveCurrentSnapshot();
 }
 
