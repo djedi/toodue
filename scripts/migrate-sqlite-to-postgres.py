@@ -53,12 +53,19 @@ SEQUENCE_TABLES = [
 def check_covers_schema() -> None:
     """Refuse to run if the app's schema has a table this script doesn't know about, so a new
     table can't be silently left behind."""
-    import re
-
     schema = Path(__file__).resolve().parent.parent / "backend" / "src" / "schema.sql"
     if not schema.exists():
         return
-    tables = set(re.findall(r"CREATE TABLE IF NOT EXISTS (\w+)", schema.read_text()))
+    # Let SQLite itself read the schema, so every way of declaring a table is counted.
+    probe = sqlite3.connect(":memory:")
+    probe.executescript(schema.read_text())
+    tables = {
+        row[0]
+        for row in probe.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
+        )
+    }
+    probe.close()
     unknown = tables - {t for t, _ in TABLES} - SKIPPED_TABLES
     if unknown:
         raise SystemExit(f"schema has tables this script doesn't migrate: {', '.join(sorted(unknown))}")

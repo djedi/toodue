@@ -221,6 +221,9 @@ export function queueProjectReorder(items, storage) {
   saveQueue(queue, storage);
 }
 
+// The reorder endpoint takes at most this many items per request.
+const REORDER_BATCH = 500;
+
 export function queueProjectDelete(id, storage) {
   const queue = loadQueue(storage);
   if (pendingCreate(queue, 'project.create', id) && !hasOutsideReferences(queue, unsyncedSubtree(queue, id))) {
@@ -391,7 +394,16 @@ function normalizeCreateBody(body) {
 }
 
 async function replayOperation(op, client, idMap) {
-  const mapped = remapQueuedOp(op, idMap);
+  let mapped = remapQueuedOp(op, idMap);
+  // Older versions queued offline reorders as PATCHes, which can't change sort order: send
+  // them as the reorder they were.
+  if (mapped.type === 'project.patch' && mapped.body?.sort_order !== undefined) {
+    const { sort_order, parent_id, ...rest } = mapped.body;
+    if (Object.keys(rest).filter((k) => k !== 'id').length) {
+      await client.request('PATCH', `/projects/${mapped.id}`, rest);
+    }
+    mapped = { type: 'project.reorder', items: [{ id: mapped.id, parent_id: parent_id ?? null, sort_order }] };
+  }
   if (mapped.type === 'task.create') mapped.body = normalizeCreateBody(mapped.body);
   switch (mapped.type) {
     case 'task.create': {
@@ -417,7 +429,9 @@ async function replayOperation(op, client, idMap) {
       await client.request('DELETE', `/projects/${mapped.id}`);
       return;
     case 'project.reorder':
-      await client.request('POST', '/projects/reorder', { items: mapped.items });
+      for (let i = 0; i < mapped.items.length; i += REORDER_BATCH) {
+        await client.request('POST', '/projects/reorder', { items: mapped.items.slice(i, i + REORDER_BATCH) });
+      }
       return;
     default:
       throw new Error(`Unknown offline operation: ${mapped.type}`);

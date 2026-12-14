@@ -433,3 +433,23 @@ test('an offline reorder replays as one reorder request with resolved ids', asyn
     { items: [{ id: 5, parent_id: null, sort_order: 0 }, { id: 9, parent_id: 5, sort_order: 1 }] }
   ]);
 });
+
+test('a reorder queued as PATCHes by an older version replays as reorders', async () => {
+  const storage = createMemoryStorage();
+  storage.setItem(
+    'toodue.offline.queue.v1',
+    JSON.stringify([{ type: 'project.patch', id: 4, body: { id: 4, parent_id: 2, sort_order: 3 } }])
+  );
+  const sent = [];
+  await replayQueuedOperations({ request: async (m, path, body) => (sent.push([m, path, body]), {}) }, storage);
+  assert.deepEqual(sent, [['POST', '/projects/reorder', { items: [{ id: 4, parent_id: 2, sort_order: 3 }] }]]);
+});
+
+test('a large offline reorder is sent in batches the server accepts', async () => {
+  const storage = createMemoryStorage();
+  const items = Array.from({ length: 1201 }, (_, i) => ({ id: i + 1, parent_id: null, sort_order: i }));
+  queueProjectReorder(items, storage);
+  const sizes = [];
+  await replayQueuedOperations({ request: async (m, path, body) => (sizes.push(body.items.length), {}) }, storage);
+  assert.deepEqual(sizes, [500, 500, 201]);
+});
