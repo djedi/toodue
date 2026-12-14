@@ -402,3 +402,11 @@ test('a create whose server id was saved before its acknowledgement is not sent 
   await replayQueuedOperations({ request: async (m, path) => (sent.push(`${m} ${path}`), {}) }, storage);
   assert.deepEqual(sent, []);
 });
+
+test('completing an unsynced parent keeps its subtasks and completes it after creating them', () => {
+  const storage = createMemoryStorage();
+  queueTaskCreate(createOfflineTask({ project_id: 1, name: 'Parent' }, { userId: 7, tempId: -1 }), storage);
+  queueTaskCreate(createOfflineTask({ project_id: 1, parent_id: -1, name: 'Sub' }, { userId: 7, tempId: -2 }), storage);
+  queueTaskPatch(-1, { completed: true, completed_on: '2026-12-14' }, storage);
+  assert.deepEqual(queued(storage).map((op) => op.type), ['task.create', 'task.create', 'task.patch']);
+});

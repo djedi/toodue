@@ -158,7 +158,15 @@ export function queueTaskPatch(id, body, storage) {
   const create = mergeTarget(queue, 'task.create', id, body);
   if (create) {
     if (body.completed === true) {
-      saveQueue(dropTaskOps(queue, new Set([id])), storage);
+      // Never synced and done already: skip it entirely, unless it has subtasks, which the
+      // server must create and then complete along with it.
+      const hasSubtasks = queue.some((op) => op.type === 'task.create' && op.body?.parent_id === id);
+      if (!hasSubtasks) {
+        saveQueue(dropTaskOps(queue, new Set([id])), storage);
+        return;
+      }
+      push(queue, { type: 'task.patch', id, body });
+      saveQueue(queue, storage);
       return;
     }
     const { completed, completed_on, ...createFields } = body;
