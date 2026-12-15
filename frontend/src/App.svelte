@@ -22,6 +22,8 @@
   import { getQuickAddDefaults } from './lib/quickAdd.js';
   import { todayStr } from './lib/dates.js';
   import { resolveShortcut, isTypingTarget, goState, moveTaskFocus } from './lib/shortcuts.js';
+  import { isTauri } from './lib/native.js';
+  import { listen } from '@tauri-apps/api/event';
 
   boot();
 
@@ -105,6 +107,15 @@
   function openQuickAdd() {
     ui.quickAdd = getQuickAddDefaults({ view: ui.view, projectId: ui.projectId, today: todayStr() });
   }
+
+  // The macOS app's global shortcut and menu bar item ask for Quick Add.
+  $effect(() => {
+    if (!isTauri) return;
+    const unlisten = listen('toodue://quick-add', () => {
+      if (data.user && data.ready && !ui.selecting && !ui.quickAdd) openQuickAdd();
+    });
+    return () => unlisten.then((stop) => stop());
+  });
 
   // "G" waits briefly for the view letter that follows it.
   let pendingGTimer;

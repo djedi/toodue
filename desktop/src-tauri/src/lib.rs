@@ -1,0 +1,122 @@
+//! TooDue for macOS: a thin Tauri shell around the bundled Svelte frontend.
+//!
+//! Adds what the web app can't do on its own: a menu bar icon, a global
+//! quick-add shortcut, session-token storage in the Keychain, and opening
+//! links in the default browser.
+
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tauri::tray::TrayIconBuilder;
+use tauri::{AppHandle, Emitter, Manager, RunEvent, WindowEvent};
+use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
+use tauri_plugin_opener::OpenerExt;
+
+const QUICK_ADD_SHORTCUT: &str = "CmdOrCtrl+Shift+Space";
+const KEYCHAIN_SERVICE: &str = "com.toodue.mac";
+const KEYCHAIN_ACCOUNT: &str = "session-token";
+
+fn keychain_entry() -> Result<keyring::Entry, String> {
+    keyring::Entry::new(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT).map_err(|e| e.to_string())
+}
+
+/// The saved session token, or None when signed out.
+#[tauri::command]
+fn token_get() -> Result<Option<String>, String> {
+    match keychain_entry()?.get_password() {
+        Ok(token) => Ok(Some(token)),
+        Err(keyring::Error::NoEntry) => Ok(None),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// Saves the session token, or deletes it when `token` is None (sign-out).
+#[tauri::command]
+fn token_set(token: Option<String>) -> Result<(), String> {
+    let entry = keychain_entry()?;
+    match token {
+        Some(token) => entry.set_password(&token).map_err(|e| e.to_string()),
+        None => match entry.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(e) => Err(e.to_string()),
+        },
+    }
+}
+
+/// Opens an http(s) URL in the default browser (downloads, Google connect).
+#[tauri::command]
+fn open_external(app: AppHandle, url: String) -> Result<(), String> {
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return Err("only http(s) links can be opened".into());
+    }
+    app.opener().open_url(url, None::<&str>).map_err(|e| e.to_string())
+}
+
+fn show_main(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
+
+/// Brings the window forward and asks the frontend to open Quick Add.
+fn quick_add(app: &AppHandle) {
+    show_main(app);
+    let _ = app.emit_to("main", "toodue://quick-add", ());
+}
+
+pub fn run() {
+    let app = tauri::Builder::default()
+        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_window_state::Builder::default().build())
+        .plugin(
+            tauri_plugin_global_shortcut::Builder::new()
+                .with_handler(|app, _shortcut, event| {
+                    if event.state() == ShortcutState::Pressed {
+                        quick_add(app);
+                    }
+                })
+                .build(),
+        )
+        .invoke_handler(tauri::generate_handler![token_get, token_set, open_external])
+        .setup(|app| {
+            // Another app may already own the shortcut; the app still works without it.
+            if let Err(e) = app.global_shortcut().register(QUICK_ADD_SHORTCUT) {
+                eprintln!("could not register {QUICK_ADD_SHORTCUT}: {e}");
+            }
+
+            let quick = MenuItem::with_id(app, "quick-add", "Quick Add Task", true, Some(QUICK_ADD_SHORTCUT))?;
+            let open = MenuItem::with_id(app, "open", "Open TooDue", true, None::<&str>)?;
+            let quit = MenuItem::with_id(app, "quit", "Quit TooDue", true, Some("CmdOrCtrl+Q"))?;
+            let menu = Menu::with_items(app, &[&quick, &open, &PredefinedMenuItem::separator(app)?, &quit])?;
+            TrayIconBuilder::with_id("main")
+                .icon_templated(tauri::image::Image::from_bytes(include_bytes!("../icons/tray.png"))?)
+                .tooltip("TooDue")
+                .menu(&menu)
+                .on_menu_event(|app, event| match event.id().as_ref() {
+                    "quick-add" => quick_add(app),
+                    "open" => show_main(app),
+                    "quit" => app.exit(0),
+                    _ => {}
+                })
+                .build(app)?;
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            // Closing the window hides it, like Mail or Reminders; Quit ends the app.
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                if window.label() == "main" {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
+        })
+        .build(tauri::generate_context!())
+        .expect("error while building TooDue");
+
+    app.run(|app, event| {
+        // Clicking the Dock icon brings the hidden window back.
+        if let RunEvent::Reopen { .. } = event {
+            show_main(app);
+        }
+    });
+}

@@ -1,0 +1,15 @@
+{
+  "name": "toodue-desktop",
+  "version": "1.0.0",
+  "description": "TooDue for macOS (Tauri)",
+  "scripts": {
+    "dev": "tauri dev",
+    "build": "tauri build",
+    "tauri": "tauri"
+  },
+  "type": "commonjs",
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.13.1"
+  },
+  "private": true
+}

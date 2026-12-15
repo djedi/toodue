@@ -44,7 +44,7 @@ test('bootstrap, mobile-only root scaling, scalable inputs, and Settings wiring 
   const main = readFileSync(new URL('../main.js', import.meta.url), 'utf8');
   const settings = readFileSync(new URL('./components/Settings.svelte', import.meta.url), 'utf8');
   assert.match(main, /applyDisplaySize\(readDisplaySize\(\)\)/);
-  assert.match(main, /dataset.native = String\(isNative\)/);
+  assert.match(main, /dataset.native = String\(isMobileNative\)/);
   assert.match(css, /@media \(max-width: 767px\)\s*\{\s*html \{ font-size: var\(--mobile-font-size, 100%\); \}/);
   assert.match(css, /html\[data-native='true'\] \{ font-size: var\(--mobile-font-size, 100%\); \}/);
   assert.match(css, /font-size: max\(16px, 1rem\) !important/);

@@ -214,13 +214,15 @@ fn router(state: AppState) -> Router {
         .route("/google/callback", get(gcal::callback))
         .route("/google/disconnect", post(gcal::disconnect))
         .route("/google/webhook", post(gcal::webhook))
-        // The Capacitor iOS/Android shells serve the SPA from these local origins
-        // and authenticate with bearer session tokens, never cookies.
+        // The Capacitor iOS/Android shells and the macOS (Tauri) app serve the SPA
+        // from these local origins and authenticate with bearer session tokens,
+        // never cookies.
         .layer(
             CorsLayer::new()
                 .allow_origin(AllowOrigin::list([
                     HeaderValue::from_static("capacitor://localhost"),
                     HeaderValue::from_static("https://localhost"),
+                    HeaderValue::from_static("tauri://localhost"),
                 ]))
                 .allow_methods(Any)
                 .allow_headers([

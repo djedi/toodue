@@ -1,15 +1,34 @@
 import { Capacitor } from '@capacitor/core';
+import { invoke } from '@tauri-apps/api/core';
 
 // Native (Capacitor) builds bundle the SPA locally, so the API lives on another
 // origin. Set VITE_API_BASE (e.g. https://toodue.example.com) when building them.
 // Cookies don't cross origins, so native builds authenticate with a session
 // token sent as a bearer header instead.
-export const isNative = Capacitor.isNativePlatform();
+// The macOS app (Tauri) behaves like the native shells for auth and API calls, but
+// it's a desktop: isMobileNative gates the phone/tablet-only styling.
+export const isTauri = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+export const isMobileNative = Capacitor.isNativePlatform();
+export const isNative = isMobileNative || isTauri;
 export const API_BASE = (import.meta.env.VITE_API_BASE || '').replace(/\/+$/, '');
 
 const TOKEN_KEY = 'toodue-session-token';
 
+// The macOS app keeps the token in the Keychain. Reads have to be synchronous, so
+// it's loaded once before the app mounts (initSessionToken) and cached here.
+let tauriToken = null;
+
+export async function initSessionToken() {
+  if (!isTauri) return;
+  try {
+    tauriToken = (await invoke('token_get')) || null;
+  } catch (err) {
+    console.error('Could not read the session token from the Keychain', err);
+  }
+}
+
 export function sessionToken() {
+  if (isTauri) return tauriToken;
   if (!isNative) return null;
   try {
     return localStorage.getItem(TOKEN_KEY);
@@ -19,6 +38,13 @@ export function sessionToken() {
 }
 
 export function setSessionToken(token) {
+  if (isTauri) {
+    tauriToken = token || null;
+    invoke('token_set', { token: tauriToken }).catch((err) =>
+      console.error('Could not save the session token to the Keychain', err)
+    );
+    return;
+  }
   if (!isNative) return;
   try {
     if (token) localStorage.setItem(TOKEN_KEY, token);
@@ -39,5 +65,7 @@ export async function openApiLink(event, path, post) {
   if (!isNative) return;
   event.preventDefault();
   const { token } = await post('/auth/link-token', { path });
-  window.location.href = apiUrl(path) + '?link_token=' + encodeURIComponent(token);
+  const url = apiUrl(path) + '?link_token=' + encodeURIComponent(token);
+  if (isTauri) await invoke('open_external', { url });
+  else window.location.href = url;
 }
