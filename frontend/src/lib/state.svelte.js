@@ -335,6 +335,7 @@ export function connectSSE() {
 }
 
 function retrySSE(gen) {
+  if (gen !== sseGen) return; // a newer connection attempt owns the retry timer
   clearTimeout(sseRetry);
   sseRetry = setTimeout(() => {
     if (gen === sseGen && data.user && !data.offline) connectSSE();
@@ -346,10 +347,15 @@ function openEventStream(url, gen) {
   es.onopen = () => {
     data.offline = false;
   };
+  const source = es;
   es.onerror = () => {
+    const closed = source.readyState === EventSource.CLOSED;
+    // A closed stream never reconnects by itself: forget it, so coming back online (or the
+    // retry below) opens a new one.
+    if (closed && es === source) es = null;
     if (typeof navigator !== 'undefined' && navigator.onLine === false) markOffline();
     // A link token works once: when the browser's own reconnect is refused, get a new one.
-    else if (isNative && es?.readyState === EventSource.CLOSED) retrySSE(gen);
+    else if (isNative && closed) retrySSE(gen);
   };
   es.onmessage = (e) => {
     if (!e.data || e.data === 'ping') return;
