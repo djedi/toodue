@@ -116,9 +116,12 @@ function markOnline() {
     syncOfflineQueue().catch(() => {});
   } else {
     // An edit that fails while this loads gets queued: send it once the refresh is done.
+    const gen = sessionGen;
     refresh()
+      .catch(() => {})
       .then(() => {
-        if (hasQueuedOperations()) return syncOfflineQueue();
+        // Whether or not the refresh worked, send anything that got queued meanwhile.
+        if (gen === sessionGen && data.user && hasQueuedOperations()) return syncOfflineQueue();
       })
       .catch(() => {});
     if (!es) connectSSE();
@@ -267,6 +270,7 @@ export async function refresh() {
     saveCurrentSnapshot();
     bus.dispatchEvent(new CustomEvent('tasks-refreshed'));
   } catch (err) {
+    if (gen !== sessionGen) return; // signed out meanwhile: don't restore anyone's snapshot
     if (isOfflineError(err) && restoreSnapshot()) return;
     throw err;
   }
@@ -529,6 +533,8 @@ export async function syncOfflineQueue() {
     return;
   }
   data.syncPending = true;
+  let done;
+  syncDone = new Promise((r) => (done = r));
   try {
     if (hasQueuedOperations()) endSelection(); // replay swaps temp ids for real ones; a selection can't follow
     const result = await replayQueuedOperations({ request, refresh });
@@ -542,8 +548,12 @@ export async function syncOfflineQueue() {
     throw err;
   } finally {
     data.syncPending = false;
+    done();
   }
 }
+
+// Settles when the current offline replay finishes (resolved immediately when none runs).
+let syncDone = Promise.resolve();
 
 /*
  * Mutations apply to local state immediately (optimistic), then reconcile with the server
@@ -571,9 +581,14 @@ export function isTaskDeleted(id) {
 export async function resolveId(id) {
   if (createdIds.has(id)) return createdIds.get(id);
   const pending = pendingCreates.get(id);
-  // A row created offline and already synced, still shown under its temporary id until the
-  // list refreshes: use the server id the sync recorded.
-  if (!pending) return offlineServerId(id) ?? id;
+  if (!pending) {
+    if (typeof id !== 'number' || id >= 0) return id;
+    // A row created offline, still shown under its temporary id. Let a running replay finish
+    // first, so this edit can't overtake older ones still queued for the same task, then use
+    // the server id the sync recorded.
+    if (data.syncPending) await syncDone;
+    return offlineServerId(id) ?? id;
+  }
   const real = await pending;
   return real ? real.id : id;
 }

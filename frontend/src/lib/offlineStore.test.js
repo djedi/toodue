@@ -507,3 +507,13 @@ test('an offline-created item can be looked up by its temporary id after it sync
   assert.equal(offlineServerId(-78, storage), undefined);
   assert.equal(offlineServerId(5, storage), undefined);
 });
+
+test('a malformed stored id map is ignored rather than breaking edits or replay', async () => {
+  for (const bad of ['{}', '[1]', '[[1,"x"]]', 'null']) {
+    const storage = createMemoryStorage();
+    storage.setItem('toodue.offline.idMap.v1', bad);
+    assert.equal(offlineServerId(-1, storage), undefined);
+    queueTaskPatch(4, { name: 'x' }, storage);
+    await replayQueuedOperations({ request: async () => ({}) }, storage);
+  }
+});

@@ -167,6 +167,22 @@ async fn find_or_create_project(
 }
 
 pub async fn backup(
+    state: State<AppState>,
+    user: AuthUser,
+    multipart: Multipart,
+) -> ApiResult<Json<Value>> {
+    // The import writes as it goes, so a database conflict partway isn't safely retryable:
+    // don't tell the client to simply try again (it would duplicate what already went in).
+    backup_inner(state, user, multipart).await.map_err(|e| {
+        if e.is_retryable() {
+            ApiError::internal("the import stopped partway; check what was imported before trying again")
+        } else {
+            e
+        }
+    })
+}
+
+async fn backup_inner(
     State(st): State<AppState>,
     AuthUser(user): AuthUser,
     mut multipart: Multipart,
@@ -195,12 +211,20 @@ pub async fn backup(
     // Parsing and inflating the archive is CPU work: keep it off the async workers.
     let csv_files: Vec<(String, String)> = tokio::task::spawn_blocking(move || {
         let mut csv_files: Vec<(String, String)> = Vec::new();
+        // Count entries from the raw central directory before the zip crate parses (and
+        // allocates for) every one of them; its own count collapses duplicate names.
+        match zip_entry_count(&bytes) {
+            Some(n) if n <= MAX_IMPORT_ZIP_ENTRIES as u64 => {}
+            Some(_) => return Err(ApiError::bad_request("backup contains too many files")),
+            None => {
+                return Err(ApiError::bad_request(
+                    "that doesn't look like a compatible task backup (.zip)",
+                ))
+            }
+        }
         let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|_| {
             ApiError::bad_request("that doesn't look like a compatible task backup (.zip)")
         })?;
-        if archive.len() > MAX_IMPORT_ZIP_ENTRIES {
-            return Err(ApiError::bad_request("backup contains too many files"));
-        }
         let mut total_uncompressed = 0u64;
         for i in 0..archive.len() {
             let file = archive
@@ -366,4 +390,56 @@ pub async fn backup(
         "sections_flattened": sections,
         "recurring_converted": recurring,
     })))
+}
+
+/// Total entries recorded in a ZIP's end-of-central-directory record (ZIP64 aware), without
+/// parsing the entries themselves. None if no valid record is found.
+fn zip_entry_count(bytes: &[u8]) -> Option<u64> {
+    const EOCD: [u8; 4] = [0x50, 0x4b, 0x05, 0x06];
+    const LOCATOR: [u8; 4] = [0x50, 0x4b, 0x06, 0x07];
+    const EOCD64: [u8; 4] = [0x50, 0x4b, 0x06, 0x06];
+    let u16_at = |at: usize| Some(u16::from_le_bytes(bytes.get(at..at + 2)?.try_into().ok()?));
+    let u64_at = |at: usize| Some(u64::from_le_bytes(bytes.get(at..at + 8)?.try_into().ok()?));
+    // The record is 22 bytes plus a comment of up to 65,535 bytes, at the very end.
+    let floor = bytes.len().saturating_sub(22 + 65_535);
+    let eocd = (floor..=bytes.len().checked_sub(22)?)
+        .rev()
+        .find(|&i| bytes[i..i + 4] == EOCD)?;
+    let total = u16_at(eocd + 10)?;
+    if total != 0xFFFF {
+        return Some(u64::from(total));
+    }
+    // ZIP64: a locator just before the record points at the ZIP64 record holding the count.
+    let locator = eocd.checked_sub(20)?;
+    if bytes.get(locator..locator + 4)? != LOCATOR {
+        return None;
+    }
+    let record = usize::try_from(u64_at(locator + 8)?).ok()?;
+    if bytes.get(record..record + 4)? != EOCD64 {
+        return None;
+    }
+    u64_at(record + 32)
+}
+
+#[cfg(test)]
+mod zip_count_tests {
+    use super::zip_entry_count;
+    use std::io::Write;
+
+    #[test]
+    fn counts_entries_from_the_raw_directory() {
+        let mut buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut w = zip::ZipWriter::new(&mut buf);
+            let opts = zip::write::SimpleFileOptions::default();
+            // (The raw count doesn't look at names, so duplicates can't shrink it either.)
+            for i in 0..3 {
+                w.start_file(format!("f{i}.csv"), opts).unwrap();
+                w.write_all(b"a").unwrap();
+            }
+            w.finish().unwrap();
+        }
+        assert_eq!(zip_entry_count(buf.get_ref()), Some(3));
+        assert_eq!(zip_entry_count(b"not a zip"), None);
+    }
 }
