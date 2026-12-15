@@ -3,9 +3,10 @@
   "version": "1.0.0",
   "description": "TooDue for macOS (Tauri)",
   "scripts": {
-    "dev": "tauri dev --no-dev-server",
+    "dev": "tauri dev --no-dev-server --config src-tauri/tauri.debug.conf.json",
     "build": "tauri build",
-    "tauri": "tauri"
+    "tauri": "tauri",
+    "build:debug": "tauri build --debug --bundles app --config src-tauri/tauri.debug.conf.json"
   },
   "type": "commonjs",
   "devDependencies": {

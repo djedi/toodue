@@ -306,7 +306,7 @@
 
       <fieldset class="min-w-0 rounded-xl border border-zinc-200 px-4 py-3 dark:border-zinc-800">
         <legend class="px-1 text-sm font-medium">Mobile display size</legend>
-        <p id="display-size-help" class="text-xs text-zinc-500 dark:text-zinc-400">Text and spacing on this device only. Applies to mobile web and the native app; desktop stays standard.</p>
+        <p id="display-size-help" class="text-xs text-zinc-500 dark:text-zinc-400">Text and spacing on this device only. Applies to mobile web and the iPhone, iPad and Android apps; desktop and the Mac app stay standard.</p>
         <div class="mt-3 flex flex-wrap gap-2" aria-describedby="display-size-help">
           {#each DISPLAY_SIZES as size}
             <label class="flex min-h-11 cursor-pointer items-center gap-2 rounded-lg border border-zinc-200 px-3 py-2 text-sm has-checked:border-brand-600 has-checked:bg-brand-50 dark:border-zinc-700 dark:has-checked:bg-brand-950">

@@ -15,13 +15,14 @@ What it adds on top of the web app:
 
 ## Develop
 
-Needs Rust 1.92+ and Node 22+. The app runs on macOS 12.3+ (its WebKit is the oldest
-with the CSS cascade layers the stylesheet uses). From `desktop/`:
+Needs Rust 1.92+ and Node 22+. The app runs on macOS 13.3+ (its WebKit is the oldest
+with the CSS features the stylesheet uses: cascade layers and oklch colors). From `desktop/`:
 
 ```sh
 npm ci --prefix ../frontend
 npm ci
 npm run dev      # builds the frontend (native mode) and runs a debug app
+npm run build:debug   # debug "TooDue Dev.app" (separate storage from the release app)
 npm run build    # release TooDue.app + .dmg in src-tauri/target/release/bundle/
 ```
 

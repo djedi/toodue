@@ -26,20 +26,34 @@ fn keychain_entry(api: &str) -> Result<keyring::Entry, String> {
     keyring::Entry::new(KEYCHAIN_SERVICE, &account).map_err(|e| e.to_string())
 }
 
+/// Keychain calls can block (a locked Keychain, an access prompt), so they run off
+/// the main thread; the frontend serializes its writes.
+async fn off_main<T: Send + 'static>(f: impl FnOnce() -> Result<T, String> + Send + 'static) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(f).await.map_err(|e| e.to_string())?
+}
+
 /// The saved session token for `api`, or None when signed out.
 #[tauri::command]
-fn token_get(api: String) -> Result<Option<String>, String> {
-    match keychain_entry(&api)?.get_password() {
+async fn token_get(api: String) -> Result<Option<String>, String> {
+    off_main(move || read_token(&api)).await
+}
+
+/// Saves the session token, or deletes it when `token` is None (sign-out).
+#[tauri::command]
+async fn token_set(api: String, token: Option<String>) -> Result<(), String> {
+    off_main(move || write_token(&api, token)).await
+}
+
+fn read_token(api: &str) -> Result<Option<String>, String> {
+    match keychain_entry(api)?.get_password() {
         Ok(token) => Ok(Some(token)),
         Err(keyring::Error::NoEntry) => Ok(None),
         Err(e) => Err(e.to_string()),
     }
 }
 
-/// Saves the session token, or deletes it when `token` is None (sign-out).
-#[tauri::command]
-fn token_set(api: String, token: Option<String>) -> Result<(), String> {
-    let entry = keychain_entry(&api)?;
+fn write_token(api: &str, token: Option<String>) -> Result<(), String> {
+    let entry = keychain_entry(api)?;
     match token {
         Some(token) => entry.set_password(&token).map_err(|e| e.to_string()),
         None => match entry.delete_credential() {

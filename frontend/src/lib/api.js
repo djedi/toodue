@@ -82,7 +82,11 @@ export async function request(method, path, body) {
       })
         .catch(() => {})
         .finally(() => clearTimeout(timer));
-      throw new Error('Could not save your sign-in to the Keychain. Please try again.');
+      throw new Error(
+        path === '/auth/register'
+          ? 'Your account was created, but your sign-in could not be saved to the Keychain. Log in to continue.'
+          : 'Could not save your sign-in to the Keychain. Please try again.'
+      );
     }
   }
   return json;
