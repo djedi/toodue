@@ -163,8 +163,9 @@ html[data-native='true'] :is(input, textarea, select) { font-size: max(16px, 1re
 .display-size-preview { font-size: calc(1rem * var(--preview-scale, 1)); overflow-wrap: anywhere; }
 html[data-native='true'] .display-size-preview { font-size: 1rem; }
 
+/* A narrow Mac app window is still a desktop: no mobile scaling there. */
 @media (max-width: 767px) {
-  html { font-size: var(--mobile-font-size, 100%); }
+  html:not([data-desktop-app]) { font-size: var(--mobile-font-size, 100%); }
   body { overflow-wrap: anywhere; }
   .display-size-preview { font-size: 1rem; }
 }

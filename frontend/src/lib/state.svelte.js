@@ -1,6 +1,6 @@
 import { api, request, setUnauthorizedHandler, isOfflineError } from './api.js';
 import { todayStr } from './dates.js';
-import { apiUrl, isNative, setSessionToken } from './native.js';
+import { apiUrl, isNative, isTauri, sessionToken, setSessionToken } from './native.js';
 import {
   clearOfflineState,
   createOfflineProject,
@@ -1101,6 +1101,23 @@ export async function deleteAccount(password) {
 }
 
 export async function signOut() {
+  if (isTauri) {
+    // Forget the sign-in locally first, so quitting during a slow logout can't bring
+    // it back on relaunch; then end the session on the server, bounded.
+    const token = sessionToken();
+    clearLocalSession();
+    if (!token) return;
+    const abort = new AbortController();
+    const timer = setTimeout(() => abort.abort(), 5000);
+    await fetch(apiUrl('/auth/logout'), {
+      method: 'POST',
+      headers: { 'X-TooDue-Client': 'native', Authorization: 'Bearer ' + token },
+      signal: abort.signal
+    })
+      .catch(() => {})
+      .finally(() => clearTimeout(timer));
+    return;
+  }
   try {
     await api.post('/auth/logout');
   } catch {}
@@ -1108,7 +1125,12 @@ export async function signOut() {
 }
 
 function clearLocalSession() {
-  setSessionToken(null);
+  // The macOS app's Keychain delete is async; if it fails, native.js retries it at the
+  // next launch and won't reuse the old token meanwhile.
+  Promise.resolve(setSessionToken(null)).catch((err) => {
+    console.error(err);
+    toast("Signed out, but the Keychain couldn't remove your sign-in yet. TooDue will retry at its next launch.");
+  });
   disconnectSSE();
   clearOfflineState();
   resetMutationState();

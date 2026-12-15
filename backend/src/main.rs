@@ -214,13 +214,15 @@ fn router(state: AppState) -> Router {
         .route("/google/callback", get(gcal::callback))
         .route("/google/disconnect", post(gcal::disconnect))
         .route("/google/webhook", post(gcal::webhook))
-        // The Capacitor iOS/Android shells serve the SPA from these local origins
-        // and authenticate with bearer session tokens, never cookies.
+        // The Capacitor iOS/Android shells and the macOS (Tauri) app serve the SPA
+        // from these local origins and authenticate with bearer session tokens,
+        // never cookies.
         .layer(
             CorsLayer::new()
                 .allow_origin(AllowOrigin::list([
                     HeaderValue::from_static("capacitor://localhost"),
                     HeaderValue::from_static("https://localhost"),
+                    HeaderValue::from_static("tauri://localhost"),
                 ]))
                 .allow_methods(Any)
                 .allow_headers([
@@ -326,6 +328,45 @@ mod tests {
             .body(Body::from(if method == "GET" { "" } else { r#"{"path":"/google/connect","name":"k"}"# }))
             .unwrap();
         app.clone().oneshot(req).await.unwrap().status()
+    }
+
+    #[tokio::test]
+    async fn native_app_origins_pass_cors_preflight() {
+        let app = router(state().await);
+        for (origin, allowed) in [
+            ("tauri://localhost", true),
+            ("capacitor://localhost", true),
+            ("https://localhost", true),
+            ("https://evil.example", false),
+        ] {
+            let req = Request::builder()
+                .method("OPTIONS")
+                .uri("/api/auth/login")
+                .header("origin", origin)
+                .header("access-control-request-method", "POST")
+                .header("access-control-request-headers", "authorization,content-type,x-toodue-client")
+                .body(Body::empty())
+                .unwrap();
+            let res = app.clone().oneshot(req).await.unwrap();
+            let header = |name: &str| {
+                res.headers().get(name).map(|v| v.to_str().unwrap().to_ascii_lowercase()).unwrap_or_default()
+            };
+            if allowed {
+                assert_eq!(header("access-control-allow-origin"), origin);
+            } else {
+                assert!(res.headers().get("access-control-allow-origin").is_none(), "{origin}");
+            }
+            if allowed {
+                assert!(res.status().is_success(), "{origin}: {}", res.status());
+                let list = |name: &str| header(name).split(',').map(|v| v.trim().to_string()).collect::<Vec<_>>();
+                let methods = list("access-control-allow-methods");
+                assert!(methods.iter().any(|m| m == "*" || m == "post"), "{origin}: {methods:?}");
+                let headers = list("access-control-allow-headers");
+                for h in ["authorization", "content-type", "x-toodue-client"] {
+                    assert!(headers.iter().any(|v| v == h), "{origin}: {headers:?}");
+                }
+            }
+        }
     }
 
     #[tokio::test]

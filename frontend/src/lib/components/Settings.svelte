@@ -3,7 +3,7 @@
   import { api } from '../api.js';
   import { apiKeyCreatedMessage, maskApiKey } from '../apiKeys.js';
   import { summarizeScope } from '../oauth.js';
-  import { API_BASE, apiUrl, openApiLink } from '../native.js';
+  import { API_BASE, apiUrl, isTauri, openApiLink } from '../native.js';
   import { data, ui, refresh, refreshTasks, signOut, deleteAccount, listBlockedUsers, unblockUser, toast, markTasksDeleted, mutationSession, sessionValid } from '../state.svelte.js';
   import { purgeMessage } from '../completed.js';
   import ThemeSwitcher from './ThemeSwitcher.svelte';
@@ -41,14 +41,43 @@
   let purging = $state(false);
   let blocked = $state([]);
 
-  const loadGoogleStatus = () =>
-    api.get('/google/status').then((g) => (google = g)).catch(() => {});
+  // Only the latest status read applies, so a slow one can't undo a disconnect.
+  let googleStatusSeq = 0;
+  const loadGoogleStatus = () => {
+    const seq = ++googleStatusSeq;
+    return api
+      .get('/google/status')
+      .then((g) => seq === googleStatusSeq && (google = g))
+      .catch(() => {});
+  };
 
   // Native apps connect Google in the system browser, so re-check on return.
   $effect(() => {
     const onVisible = () => document.visibilityState === 'visible' && loadGoogleStatus();
     document.addEventListener('visibilitychange', onVisible);
-    return () => document.removeEventListener('visibilitychange', onVisible);
+    // The macOS app's window stays visible beside the browser, so it re-checks on
+    // focus, a few times in case the browser is still finishing the connection.
+    // One polling run at a time; a new focus or closing Settings cancels the old one.
+    let run = 0;
+    let retry;
+    const onFocus = () => {
+      clearTimeout(retry);
+      const mine = ++run;
+      let tries = 0;
+      const check = () =>
+        loadGoogleStatus().then(() => {
+          if (mine !== run) return;
+          if (google?.configured && !google.connected && ++tries < 8) retry = setTimeout(check, 2000);
+        });
+      check();
+    };
+    if (isTauri) window.addEventListener('focus', onFocus);
+    return () => {
+      run++;
+      clearTimeout(retry);
+      document.removeEventListener('visibilitychange', onVisible);
+      if (isTauri) window.removeEventListener('focus', onFocus);
+    };
   });
 
   $effect(() => {
@@ -132,6 +161,7 @@
       return;
     try {
       await api.post('/google/disconnect');
+      googleStatusSeq++;
       google = { ...google, connected: false };
       toast('Google Calendar disconnected');
     } catch (err) {
@@ -276,7 +306,7 @@
 
       <fieldset class="min-w-0 rounded-xl border border-zinc-200 px-4 py-3 dark:border-zinc-800">
         <legend class="px-1 text-sm font-medium">Mobile display size</legend>
-        <p id="display-size-help" class="text-xs text-zinc-500 dark:text-zinc-400">Text and spacing on this device only. Applies to mobile web and the native app; desktop stays standard.</p>
+        <p id="display-size-help" class="text-xs text-zinc-500 dark:text-zinc-400">Text and spacing on this device only. Applies to mobile web and the iPhone, iPad and Android apps; desktop and the Mac app stay standard.</p>
         <div class="mt-3 flex flex-wrap gap-2" aria-describedby="display-size-help">
           {#each DISPLAY_SIZES as size}
             <label class="flex min-h-11 cursor-pointer items-center gap-2 rounded-lg border border-zinc-200 px-3 py-2 text-sm has-checked:border-brand-600 has-checked:bg-brand-50 dark:border-zinc-700 dark:has-checked:bg-brand-950">

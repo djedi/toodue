@@ -22,6 +22,9 @@
   import { getQuickAddDefaults } from './lib/quickAdd.js';
   import { todayStr } from './lib/dates.js';
   import { resolveShortcut, isTypingTarget, goState, moveTaskFocus } from './lib/shortcuts.js';
+  import { isTauri } from './lib/native.js';
+  import { listen } from '@tauri-apps/api/event';
+  import { invoke } from '@tauri-apps/api/core';
 
   boot();
 
@@ -106,15 +109,51 @@
     ui.quickAdd = getQuickAddDefaults({ view: ui.view, projectId: ui.projectId, today: todayStr() });
   }
 
+  function isModalOpen() {
+    return (
+      Boolean(ui.quickAdd || ui.openTaskId || ui.showSettings || ui.showShortcuts) ||
+      Boolean(document.querySelector('.fixed.inset-0.bg-black\\/40'))
+    );
+  }
+
+  // The macOS app's global shortcut and menu bar item ask for Quick Add.
+  $effect(() => {
+    if (!isTauri) return;
+    // The request is latched natively; take it on each event and once after
+    // subscribing, in case it came before the app mounted.
+    const take = () =>
+      invoke('take_quick_add')
+        .then((pending) => {
+          if (!pending) return;
+          // Pressed while still starting up: open it once the app is ready.
+          if (!data.user || !data.ready) pendingQuickAdd = true;
+          else requestQuickAdd();
+        })
+        .catch(() => {});
+    const unlisten = listen('toodue://quick-add', take);
+    unlisten.then(take);
+    return () => unlisten.then((stop) => stop());
+  });
+
+  let pendingQuickAdd = $state(false);
+  $effect(() => {
+    if (pendingQuickAdd && data.user && data.ready) {
+      pendingQuickAdd = false;
+      requestQuickAdd();
+    }
+  });
+
+  function requestQuickAdd() {
+    if (onConnectPage || ui.selecting || isModalOpen()) return;
+    openQuickAdd();
+  }
+
   // "G" waits briefly for the view letter that follows it.
   let pendingGTimer;
 
   function onShortcutKeydown(e) {
     if (!data.user || !data.ready || onConnectPage || e.defaultPrevented) return;
-    const modalOpen =
-      Boolean(ui.quickAdd || ui.openTaskId || ui.showSettings || ui.showShortcuts) ||
-      Boolean(document.querySelector('.fixed.inset-0.bg-black\\/40'));
-    const action = resolveShortcut(e, { typing: isTypingTarget(e.target), modalOpen, pendingG: goState.pending });
+    const action = resolveShortcut(e, { typing: isTypingTarget(e.target), modalOpen: isModalOpen(), pendingG: goState.pending });
     clearTimeout(pendingGTimer);
     goState.pending = false;
     if (!action) return;
