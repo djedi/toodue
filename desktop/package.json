@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "description": "TooDue for macOS (Tauri)",
   "scripts": {
-    "dev": "tauri dev",
+    "dev": "tauri dev --no-dev-server",
     "build": "tauri build",
     "tauri": "tauri"
   },

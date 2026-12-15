@@ -17,6 +17,7 @@ const TOKEN_KEY = 'toodue-session-token';
 // The macOS app keeps the token in the Keychain. Reads have to be synchronous, so
 // it's loaded once before the app mounts (initSessionToken) and cached here.
 let tauriToken = null;
+let keychainWrites = Promise.resolve();
 
 // Keychain items are per API server, so a token never goes to a different one.
 function tokenScope() {
@@ -29,7 +30,8 @@ const SIGNOUT_PENDING_KEY = 'toodue-signout-pending';
 
 function signoutPending() {
   try {
-    return JSON.parse(localStorage.getItem(SIGNOUT_PENDING_KEY) || '[]');
+    const scopes = JSON.parse(localStorage.getItem(SIGNOUT_PENDING_KEY) || '[]');
+    return Array.isArray(scopes) ? scopes.filter((s) => typeof s === 'string') : [];
   } catch {
     return [];
   }
@@ -73,10 +75,15 @@ export function sessionToken() {
 // lost on relaunch and a sign-out doesn't come back).
 export function setSessionToken(token) {
   if (isTauri) {
-    tauriToken = token || null;
-    if (!tauriToken) markSignoutPending(true);
-    return invoke('token_set', { api: tokenScope(), token: tauriToken }).then(() => {
-      if (!tauriToken) markSignoutPending(false);
+    const next = token || null;
+    tauriToken = next;
+    if (!next) markSignoutPending(true);
+    // One Keychain write at a time, so an older write can't land after a newer one.
+    const write = keychainWrites.then(() => invoke('token_set', { api: tokenScope(), token: next }));
+    keychainWrites = write.catch(() => {});
+    return write.then(() => {
+      // A saved token or a completed delete both settle any earlier failed sign-out.
+      markSignoutPending(false);
     });
   }
   if (!isNative) return;

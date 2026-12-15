@@ -354,11 +354,12 @@ mod tests {
             assert_eq!(header("access-control-allow-origin") == origin, allowed, "{origin}");
             if allowed {
                 assert!(res.status().is_success(), "{origin}: {}", res.status());
-                let methods = header("access-control-allow-methods");
-                assert!(methods == "*" || methods.contains("post"), "{origin}: {methods}");
-                let headers = header("access-control-allow-headers");
+                let list = |name: &str| header(name).split(',').map(|v| v.trim().to_string()).collect::<Vec<_>>();
+                let methods = list("access-control-allow-methods");
+                assert!(methods.iter().any(|m| m == "*" || m == "post"), "{origin}: {methods:?}");
+                let headers = list("access-control-allow-headers");
                 for h in ["authorization", "content-type", "x-toodue-client"] {
-                    assert!(headers.contains(h), "{origin}: {headers}");
+                    assert!(headers.iter().any(|v| v == h), "{origin}: {headers:?}");
                 }
             }
         }
