@@ -9,17 +9,18 @@ What it adds on top of the web app:
 - **Global quick-add:** `⌘⇧Space` from anywhere opens TooDue's Quick Add.
 - **Menu bar icon:** Quick Add Task, Open TooDue, Quit.
 - **Keychain:** the session token is stored in the macOS Keychain
-  (service `com.toodue.mac`), not in localStorage.
+  (service `com.toodue.mac`, one item per API server), not in localStorage.
 - Closing the window hides it; click the Dock icon to bring it back, ⌘Q quits.
 - Attachment downloads and Google Calendar connect open in your default browser.
 
 ## Develop
 
-Needs Rust and Node. From `desktop/`:
+Needs Rust 1.92+ and Node. From `desktop/`:
 
 ```sh
-npm install
-npm run dev      # runs the frontend dev server (native mode) inside the app window
+npm ci --prefix ../frontend
+npm ci
+npm run dev      # frontend dev server in the app window; API calls go through Vite's proxy
 npm run build    # release TooDue.app + .dmg in src-tauri/target/release/bundle/
 ```
 

@@ -44,7 +44,7 @@ export async function request(method, path, body) {
   if (res.status === 401) {
     // A stale request finishing after a fresh sign-in mustn't log the user out.
     if (token !== sessionToken()) throw new Error('Not signed in');
-    setSessionToken(null);
+    setSessionToken(null)?.catch?.((err) => console.error(err));
     onUnauthorized();
     throw new Error('Not signed in');
   }
@@ -62,8 +62,20 @@ export async function request(method, path, body) {
   const json = await res.json();
   // Native sign-in responses carry the session token alongside the user.
   if (isNative && json && typeof json === 'object' && typeof json.session_token === 'string') {
-    setSessionToken(json.session_token);
+    const token = json.session_token;
     delete json.session_token;
+    try {
+      await setSessionToken(token);
+    } catch (err) {
+      console.error(err);
+      // Don't report a sign-in the app can't keep. Best effort: end that session.
+      await fetch(apiUrl('/auth/logout'), {
+        method: 'POST',
+        headers: { 'X-TooDue-Client': 'native', Authorization: 'Bearer ' + token }
+      }).catch(() => {});
+      setSessionToken(null)?.catch?.(() => {});
+      throw new Error('Could not save your sign-in to the Keychain. Please try again.');
+    }
   }
   return json;
 }

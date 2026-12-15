@@ -331,6 +331,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn native_app_origins_pass_cors_preflight() {
+        let app = router(state().await);
+        for (origin, allowed) in [
+            ("tauri://localhost", true),
+            ("capacitor://localhost", true),
+            ("https://evil.example", false),
+        ] {
+            let req = Request::builder()
+                .method("OPTIONS")
+                .uri("/api/auth/login")
+                .header("origin", origin)
+                .header("access-control-request-method", "POST")
+                .header("access-control-request-headers", "authorization,content-type,x-toodue-client")
+                .body(Body::empty())
+                .unwrap();
+            let res = app.clone().oneshot(req).await.unwrap();
+            let got = res.headers().get("access-control-allow-origin").map(|v| v.to_str().unwrap().to_string());
+            assert_eq!(got.as_deref() == Some(origin), allowed, "{origin}: {got:?}");
+        }
+    }
+
+    #[tokio::test]
     async fn login_is_rate_limited_per_email() {
         let app = router(state().await);
         let email = format!("limit-{}@example.test", auth::random_token());

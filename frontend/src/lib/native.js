@@ -18,10 +18,15 @@ const TOKEN_KEY = 'toodue-session-token';
 // it's loaded once before the app mounts (initSessionToken) and cached here.
 let tauriToken = null;
 
+// Keychain items are per API server, so a token never goes to a different one.
+function tokenScope() {
+  return API_BASE || location.origin;
+}
+
 export async function initSessionToken() {
   if (!isTauri) return;
   try {
-    tauriToken = (await invoke('token_get')) || null;
+    tauriToken = (await invoke('token_get', { api: tokenScope() })) || null;
   } catch (err) {
     console.error('Could not read the session token from the Keychain', err);
   }
@@ -37,13 +42,13 @@ export function sessionToken() {
   }
 }
 
+// Returns a promise in the macOS app: it settles once the Keychain has the change,
+// and rejects if the Keychain refused it (callers surface that, so a sign-in isn't
+// lost on relaunch and a sign-out doesn't come back).
 export function setSessionToken(token) {
   if (isTauri) {
     tauriToken = token || null;
-    invoke('token_set', { token: tauriToken }).catch((err) =>
-      console.error('Could not save the session token to the Keychain', err)
-    );
-    return;
+    return invoke('token_set', { api: tokenScope(), token: tauriToken });
   }
   if (!isNative) return;
   try {

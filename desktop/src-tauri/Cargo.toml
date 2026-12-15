@@ -3,7 +3,7 @@ name = "toodue-desktop"
 version = "0.1.0"
 description = "TooDue for macOS"
 edition = "2021"
-rust-version = "1.80"
+rust-version = "1.92"
 
 [lib]
 name = "toodue_desktop_lib"

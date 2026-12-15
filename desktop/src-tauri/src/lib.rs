@@ -12,16 +12,22 @@ use tauri_plugin_opener::OpenerExt;
 
 const QUICK_ADD_SHORTCUT: &str = "CmdOrCtrl+Shift+Space";
 const KEYCHAIN_SERVICE: &str = "com.toodue.mac";
-const KEYCHAIN_ACCOUNT: &str = "session-token";
 
-fn keychain_entry() -> Result<keyring::Entry, String> {
-    keyring::Entry::new(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT).map_err(|e| e.to_string())
+/// One Keychain item per API server (the account is the API base URL), so a build
+/// pointed at another server never sends it this server's session token. Debug
+/// builds use their own items.
+fn keychain_entry(api: &str) -> Result<keyring::Entry, String> {
+    if api.is_empty() {
+        return Err("missing API base".into());
+    }
+    let account = if cfg!(debug_assertions) { format!("dev:{api}") } else { api.to_string() };
+    keyring::Entry::new(KEYCHAIN_SERVICE, &account).map_err(|e| e.to_string())
 }
 
-/// The saved session token, or None when signed out.
+/// The saved session token for `api`, or None when signed out.
 #[tauri::command]
-fn token_get() -> Result<Option<String>, String> {
-    match keychain_entry()?.get_password() {
+fn token_get(api: String) -> Result<Option<String>, String> {
+    match keychain_entry(&api)?.get_password() {
         Ok(token) => Ok(Some(token)),
         Err(keyring::Error::NoEntry) => Ok(None),
         Err(e) => Err(e.to_string()),
@@ -30,8 +36,8 @@ fn token_get() -> Result<Option<String>, String> {
 
 /// Saves the session token, or deletes it when `token` is None (sign-out).
 #[tauri::command]
-fn token_set(token: Option<String>) -> Result<(), String> {
-    let entry = keychain_entry()?;
+fn token_set(api: String, token: Option<String>) -> Result<(), String> {
+    let entry = keychain_entry(&api)?;
     match token {
         Some(token) => entry.set_password(&token).map_err(|e| e.to_string()),
         None => match entry.delete_credential() {

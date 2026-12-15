@@ -46,9 +46,14 @@
 
   // Native apps connect Google in the system browser, so re-check on return.
   $effect(() => {
+    // The macOS app's window stays visible beside the browser, so also re-check on focus.
     const onVisible = () => document.visibilityState === 'visible' && loadGoogleStatus();
     document.addEventListener('visibilitychange', onVisible);
-    return () => document.removeEventListener('visibilitychange', onVisible);
+    window.addEventListener('focus', onVisible);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisible);
+      window.removeEventListener('focus', onVisible);
+    };
   });
 
   $effect(() => {

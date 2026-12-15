@@ -108,11 +108,19 @@
     ui.quickAdd = getQuickAddDefaults({ view: ui.view, projectId: ui.projectId, today: todayStr() });
   }
 
+  function isModalOpen() {
+    return (
+      Boolean(ui.quickAdd || ui.openTaskId || ui.showSettings || ui.showShortcuts) ||
+      Boolean(document.querySelector('.fixed.inset-0.bg-black\\/40'))
+    );
+  }
+
   // The macOS app's global shortcut and menu bar item ask for Quick Add.
   $effect(() => {
     if (!isTauri) return;
     const unlisten = listen('toodue://quick-add', () => {
-      if (data.user && data.ready && !ui.selecting && !ui.quickAdd) openQuickAdd();
+      if (!data.user || !data.ready || onConnectPage || ui.selecting || isModalOpen()) return;
+      openQuickAdd();
     });
     return () => unlisten.then((stop) => stop());
   });
@@ -122,10 +130,7 @@
 
   function onShortcutKeydown(e) {
     if (!data.user || !data.ready || onConnectPage || e.defaultPrevented) return;
-    const modalOpen =
-      Boolean(ui.quickAdd || ui.openTaskId || ui.showSettings || ui.showShortcuts) ||
-      Boolean(document.querySelector('.fixed.inset-0.bg-black\\/40'));
-    const action = resolveShortcut(e, { typing: isTypingTarget(e.target), modalOpen, pendingG: goState.pending });
+    const action = resolveShortcut(e, { typing: isTypingTarget(e.target), modalOpen: isModalOpen(), pendingG: goState.pending });
     clearTimeout(pendingGTimer);
     goState.pending = false;
     if (!action) return;
