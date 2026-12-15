@@ -5,7 +5,10 @@
   "identifier": "com.toodue.mac",
   "build": {
     "frontendDist": "../../frontend/dist",
-    "beforeDevCommand": "npm --prefix ../frontend run build -- --mode native",
+    "beforeDevCommand": {
+      "script": "npm --prefix ../frontend run build -- --mode native",
+      "wait": true
+    },
     "beforeBuildCommand": "npm --prefix ../frontend run build -- --mode native"
   },
   "app": {

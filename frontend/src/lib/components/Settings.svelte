@@ -3,7 +3,7 @@
   import { api } from '../api.js';
   import { apiKeyCreatedMessage, maskApiKey } from '../apiKeys.js';
   import { summarizeScope } from '../oauth.js';
-  import { API_BASE, apiUrl, openApiLink } from '../native.js';
+  import { API_BASE, apiUrl, isTauri, openApiLink } from '../native.js';
   import { data, ui, refresh, refreshTasks, signOut, deleteAccount, listBlockedUsers, unblockUser, toast, markTasksDeleted, mutationSession, sessionValid } from '../state.svelte.js';
   import { purgeMessage } from '../completed.js';
   import ThemeSwitcher from './ThemeSwitcher.svelte';
@@ -53,13 +53,25 @@
 
   // Native apps connect Google in the system browser, so re-check on return.
   $effect(() => {
-    // The macOS app's window stays visible beside the browser, so also re-check on focus.
     const onVisible = () => document.visibilityState === 'visible' && loadGoogleStatus();
     document.addEventListener('visibilitychange', onVisible);
-    window.addEventListener('focus', onVisible);
+    // The macOS app's window stays visible beside the browser, so it re-checks on
+    // focus, a few times in case the browser is still finishing the connection.
+    let retry;
+    const onFocus = () => {
+      clearTimeout(retry);
+      let tries = 0;
+      const check = () =>
+        loadGoogleStatus().then(() => {
+          if (google?.configured && !google.connected && ++tries < 3) retry = setTimeout(check, 2000);
+        });
+      check();
+    };
+    if (isTauri) window.addEventListener('focus', onFocus);
     return () => {
+      clearTimeout(retry);
       document.removeEventListener('visibilitychange', onVisible);
-      window.removeEventListener('focus', onVisible);
+      if (isTauri) window.removeEventListener('focus', onFocus);
     };
   });
 

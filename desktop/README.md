@@ -15,7 +15,7 @@ What it adds on top of the web app:
 
 ## Develop
 
-Needs Rust 1.92+ and Node. From `desktop/`:
+Needs Rust 1.92+ and Node 22+. From `desktop/`:
 
 ```sh
 npm ci --prefix ../frontend

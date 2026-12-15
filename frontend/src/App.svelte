@@ -119,11 +119,25 @@
   $effect(() => {
     if (!isTauri) return;
     const unlisten = listen('toodue://quick-add', () => {
-      if (!data.user || !data.ready || onConnectPage || ui.selecting || isModalOpen()) return;
-      openQuickAdd();
+      // Pressed while still starting up: open it once the app is ready.
+      if (!data.user || !data.ready) pendingQuickAdd = true;
+      else requestQuickAdd();
     });
     return () => unlisten.then((stop) => stop());
   });
+
+  let pendingQuickAdd = $state(false);
+  $effect(() => {
+    if (pendingQuickAdd && data.user && data.ready) {
+      pendingQuickAdd = false;
+      requestQuickAdd();
+    }
+  });
+
+  function requestQuickAdd() {
+    if (onConnectPage || ui.selecting || isModalOpen()) return;
+    openQuickAdd();
+  }
 
   // "G" waits briefly for the view letter that follows it.
   let pendingGTimer;

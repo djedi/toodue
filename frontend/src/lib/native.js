@@ -18,6 +18,7 @@ const TOKEN_KEY = 'toodue-session-token';
 // it's loaded once before the app mounts (initSessionToken) and cached here.
 let tauriToken = null;
 let keychainWrites = Promise.resolve();
+let keychainGen = 0;
 
 // Keychain items are per API server, so a token never goes to a different one.
 function tokenScope() {
@@ -76,14 +77,16 @@ export function sessionToken() {
 export function setSessionToken(token) {
   if (isTauri) {
     const next = token || null;
+    const gen = ++keychainGen;
     tauriToken = next;
     if (!next) markSignoutPending(true);
     // One Keychain write at a time, so an older write can't land after a newer one.
     const write = keychainWrites.then(() => invoke('token_set', { api: tokenScope(), token: next }));
     keychainWrites = write.catch(() => {});
     return write.then(() => {
-      // A saved token or a completed delete both settle any earlier failed sign-out.
-      markSignoutPending(false);
+      // The latest write succeeding (a save or a delete) settles any earlier failed
+      // sign-out; an older write finishing must not clear a newer delete's marker.
+      if (gen === keychainGen) markSignoutPending(false);
     });
   }
   if (!isNative) return;
