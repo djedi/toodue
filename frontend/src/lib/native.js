@@ -23,8 +23,34 @@ function tokenScope() {
   return API_BASE || location.origin;
 }
 
+// Set while a sign-out's Keychain delete hasn't succeeded, so a relaunch doesn't
+// sign back in with the old token; the delete is retried at the next launch.
+const SIGNOUT_PENDING_KEY = 'toodue-signout-pending';
+
+function signoutPending() {
+  try {
+    return JSON.parse(localStorage.getItem(SIGNOUT_PENDING_KEY) || '[]');
+  } catch {
+    return [];
+  }
+}
+
+function markSignoutPending(pending) {
+  const scopes = signoutPending().filter((s) => s !== tokenScope());
+  if (pending) scopes.push(tokenScope());
+  try {
+    if (scopes.length) localStorage.setItem(SIGNOUT_PENDING_KEY, JSON.stringify(scopes));
+    else localStorage.removeItem(SIGNOUT_PENDING_KEY);
+  } catch {}
+}
+
 export async function initSessionToken() {
   if (!isTauri) return;
+  if (signoutPending().includes(tokenScope())) {
+    tauriToken = null;
+    await setSessionToken(null).catch((err) => console.error(err));
+    return;
+  }
   try {
     tauriToken = (await invoke('token_get', { api: tokenScope() })) || null;
   } catch (err) {
@@ -48,7 +74,10 @@ export function sessionToken() {
 export function setSessionToken(token) {
   if (isTauri) {
     tauriToken = token || null;
-    return invoke('token_set', { api: tokenScope(), token: tauriToken });
+    if (!tauriToken) markSignoutPending(true);
+    return invoke('token_set', { api: tokenScope(), token: tauriToken }).then(() => {
+      if (!tauriToken) markSignoutPending(false);
+    });
   }
   if (!isNative) return;
   try {

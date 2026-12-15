@@ -41,8 +41,15 @@
   let purging = $state(false);
   let blocked = $state([]);
 
-  const loadGoogleStatus = () =>
-    api.get('/google/status').then((g) => (google = g)).catch(() => {});
+  // Only the latest status read applies, so a slow one can't undo a disconnect.
+  let googleStatusSeq = 0;
+  const loadGoogleStatus = () => {
+    const seq = ++googleStatusSeq;
+    return api
+      .get('/google/status')
+      .then((g) => seq === googleStatusSeq && (google = g))
+      .catch(() => {});
+  };
 
   // Native apps connect Google in the system browser, so re-check on return.
   $effect(() => {
@@ -137,6 +144,7 @@
       return;
     try {
       await api.post('/google/disconnect');
+      googleStatusSeq++;
       google = { ...google, connected: false };
       toast('Google Calendar disconnected');
     } catch (err) {

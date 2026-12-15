@@ -1108,12 +1108,9 @@ export async function signOut() {
 }
 
 function clearLocalSession() {
-  // The macOS app's Keychain write is async; if it fails the token would come back on
-  // relaunch, so say so instead of failing silently.
-  Promise.resolve(setSessionToken(null)).catch((err) => {
-    console.error(err);
-    toast('Could not remove your sign-in from the Keychain. Sign out again to retry.');
-  });
+  // The macOS app's Keychain delete is async; if it fails, native.js retries it at the
+  // next launch and won't reuse the old token meanwhile.
+  Promise.resolve(setSessionToken(null)).catch((err) => console.error(err));
   disconnectSSE();
   clearOfflineState();
   resetMutationState();

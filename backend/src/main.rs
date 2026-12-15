@@ -336,6 +336,7 @@ mod tests {
         for (origin, allowed) in [
             ("tauri://localhost", true),
             ("capacitor://localhost", true),
+            ("https://localhost", true),
             ("https://evil.example", false),
         ] {
             let req = Request::builder()
@@ -347,8 +348,19 @@ mod tests {
                 .body(Body::empty())
                 .unwrap();
             let res = app.clone().oneshot(req).await.unwrap();
-            let got = res.headers().get("access-control-allow-origin").map(|v| v.to_str().unwrap().to_string());
-            assert_eq!(got.as_deref() == Some(origin), allowed, "{origin}: {got:?}");
+            let header = |name: &str| {
+                res.headers().get(name).map(|v| v.to_str().unwrap().to_ascii_lowercase()).unwrap_or_default()
+            };
+            assert_eq!(header("access-control-allow-origin") == origin, allowed, "{origin}");
+            if allowed {
+                assert!(res.status().is_success(), "{origin}: {}", res.status());
+                let methods = header("access-control-allow-methods");
+                assert!(methods == "*" || methods.contains("post"), "{origin}: {methods}");
+                let headers = header("access-control-allow-headers");
+                for h in ["authorization", "content-type", "x-toodue-client"] {
+                    assert!(headers.contains(h), "{origin}: {headers}");
+                }
+            }
         }
     }
 

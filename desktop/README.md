@@ -20,7 +20,7 @@ Needs Rust 1.92+ and Node. From `desktop/`:
 ```sh
 npm ci --prefix ../frontend
 npm ci
-npm run dev      # frontend dev server in the app window; API calls go through Vite's proxy
+npm run dev      # builds the frontend (native mode) and runs a debug app
 npm run build    # release TooDue.app + .dmg in src-tauri/target/release/bundle/
 ```
 

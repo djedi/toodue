@@ -5,8 +5,7 @@
   "identifier": "com.toodue.mac",
   "build": {
     "frontendDist": "../../frontend/dist",
-    "devUrl": "http://localhost:5173",
-    "beforeDevCommand": "VITE_API_BASE= npm --prefix ../frontend run dev -- --mode native",
+    "beforeDevCommand": "npm --prefix ../frontend run build -- --mode native",
     "beforeBuildCommand": "npm --prefix ../frontend run build -- --mode native"
   },
   "app": {

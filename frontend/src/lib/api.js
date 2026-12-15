@@ -68,12 +68,14 @@ export async function request(method, path, body) {
       await setSessionToken(token);
     } catch (err) {
       console.error(err);
-      // Don't report a sign-in the app can't keep. Best effort: end that session.
+      // Don't report a sign-in the app can't keep: forget it now, then end that
+      // session on the server (best effort, and never left hanging).
+      setSessionToken(null)?.catch?.(() => {});
       await fetch(apiUrl('/auth/logout'), {
         method: 'POST',
-        headers: { 'X-TooDue-Client': 'native', Authorization: 'Bearer ' + token }
+        headers: { 'X-TooDue-Client': 'native', Authorization: 'Bearer ' + token },
+        signal: AbortSignal.timeout ? AbortSignal.timeout(5000) : undefined
       }).catch(() => {});
-      setSessionToken(null)?.catch?.(() => {});
       throw new Error('Could not save your sign-in to the Keychain. Please try again.');
     }
   }
