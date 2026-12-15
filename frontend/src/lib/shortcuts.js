@@ -118,7 +118,10 @@ export function taskRows(root = document) {
 export function moveTaskFocus(step, root = document) {
   const rows = taskRows(root);
   if (!rows.length) return null;
-  const current = rows.indexOf(root.activeElement?.closest?.('[data-task-row]'));
+  // Focus may be on a row's own controls (its complete button) rather than the row itself.
+  const active = root.activeElement;
+  const row = active?.closest?.('[data-task-row]') ?? active?.closest?.('li')?.querySelector?.('[data-task-row]');
+  const current = rows.indexOf(row);
   const next = current === -1 ? (step > 0 ? 0 : rows.length - 1) : Math.min(rows.length - 1, Math.max(0, current + step));
   focusRow(rows[next]);
   return rows[next];

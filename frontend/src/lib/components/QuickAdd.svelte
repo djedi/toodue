@@ -1,4 +1,5 @@
 <script>
+  import { dialog } from '../dialog.js';
   import { data, ui, addTask, inboxProject, toast } from '../state.svelte.js';
   import { tick } from 'svelte';
   import { activeShortcut, shortcutOptions, consumeShortcut, parseQuickAdd } from '../quickAdd.js';
@@ -129,6 +130,7 @@
 >
   <div
     role="dialog"
+    use:dialog
     aria-modal="true"
     aria-label="New task"
     class="composer relative max-h-[85dvh] overflow-y-auto w-full rounded-t-2xl bg-white shadow-xl sm:max-w-xl sm:rounded-2xl dark:bg-zinc-900"
