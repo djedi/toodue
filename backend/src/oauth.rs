@@ -45,12 +45,19 @@ fn iso_in(d: Duration) -> String {
 /// Public origin of this server, e.g. `https://app.toodue.com`. `PUBLIC_URL` wins;
 /// otherwise it is derived from the (possibly proxied) request.
 pub fn base_url(headers: &HeaderMap) -> String {
-    if let Some(url) = std::env::var("PUBLIC_URL").ok().filter(|s| !s.is_empty()) {
+    base_url_from(
+        headers,
+        std::env::var("PUBLIC_URL").ok().as_deref(),
+        crate::ratelimit::trust_proxy_headers(),
+    )
+}
+
+/// `PUBLIC_URL` when set; otherwise the request's host and scheme. X-Forwarded-* only count
+/// behind a proxy we were told to trust, or anyone could point OAuth discovery at their host.
+fn base_url_from(headers: &HeaderMap, public_url: Option<&str>, trusted: bool) -> String {
+    if let Some(url) = public_url.filter(|s| !s.is_empty()) {
         return url.trim_end_matches('/').to_string();
     }
-    // X-Forwarded-* only count behind a proxy we were told to trust; otherwise anyone could
-    // point OAuth discovery at their own host.
-    let trusted = crate::ratelimit::trust_proxy_headers();
     let get = |name: &str| {
         if name.starts_with("x-forwarded-") && !trusted {
             return None;
@@ -651,8 +658,8 @@ pub async fn authorize(
 
     let id = random_token();
     let res = sqlx::query(&*crate::db::sql(
-        "INSERT INTO oauth_requests (id, client_id, redirect_uri, scope, state, code_challenge, resource, expires_at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO oauth_requests (id, client_id, redirect_uri, scope, state, code_challenge, resource, expires_at, redirect_explicit) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
     ))
     .bind(&id)
     .bind(&client.id)
@@ -662,6 +669,7 @@ pub async fn authorize(
     .bind(challenge)
     .bind(if scoped { Some(sowahabit::RESOURCE) } else { get("resource") })
     .bind(iso_in(Duration::seconds(REQUEST_SECS)))
+    .bind(i64::from(get("redirect_uri").is_some()))
     .execute(&st.db.pool)
     .await;
     if let Err(e) = res {
@@ -682,11 +690,12 @@ struct PendingRequest {
     code_challenge: String,
     name: String,
     client_uri: Option<String>,
+    redirect_explicit: i64,
 }
 
 async fn pending_request(st: &AppState, id: &str) -> ApiResult<PendingRequest> {
     sqlx::query_as::<_, PendingRequest>(&*crate::db::sql(
-        "SELECT r.client_id, r.redirect_uri, r.scope, r.state, r.code_challenge, c.name, c.client_uri \
+        "SELECT r.client_id, r.redirect_uri, r.scope, r.state, r.code_challenge, c.name, c.client_uri, r.redirect_explicit \
          FROM oauth_requests r JOIN oauth_clients c ON c.id = r.client_id \
          WHERE r.id = ? AND r.expires_at > ?",
     ))
@@ -806,8 +815,8 @@ pub async fn decide(
         }
         let code = random_token();
         sqlx::query(&*crate::db::sql(
-            "INSERT INTO oauth_codes (code_hash, grant_id, redirect_uri, code_challenge, scope, expires_at) \
-             VALUES (?, ?, ?, ?, ?, ?)",
+            "INSERT INTO oauth_codes (code_hash, grant_id, redirect_uri, code_challenge, scope, expires_at, redirect_explicit) \
+             VALUES (?, ?, ?, ?, ?, ?, ?)",
         ))
         .bind(hash_token(&code))
         .bind(grant_id)
@@ -815,6 +824,7 @@ pub async fn decide(
         .bind(&req.code_challenge)
         .bind(&scope)
         .bind(iso_in(Duration::seconds(CODE_SECS)))
+        .bind(req.redirect_explicit)
         .execute(&mut *tx)
         .await?;
         params.push(("code", code));
@@ -1000,27 +1010,15 @@ pub async fn token(
             let (grant_id, grant_client, grant_scope) = lock_code_grant(&mut tx, &code_hash, false)
                 .await?
                 .ok_or_else(invalid)?;
-            let row: Option<(String, String, String, String)> = sqlx::query_as(&*crate::db::sql(
+            let row: Option<(String, String, String, String, i64)> = sqlx::query_as(&*crate::db::sql(
                 "DELETE FROM oauth_codes WHERE code_hash = ? AND grant_id = ? \
-                 RETURNING redirect_uri, code_challenge, scope, expires_at",
+                 RETURNING redirect_uri, code_challenge, scope, expires_at, redirect_explicit",
             ))
             .bind(&code_hash)
             .bind(grant_id)
             .fetch_optional(&mut *tx)
             .await?;
-            let (redirect_uri, challenge, scope, expires_at) = row.ok_or_else(invalid)?;
-            // RFC 6749 §4.1.3: redirect_uri must be repeated when the authorization request
-            // named one. Authorize only lets a client omit it when it registered exactly one,
-            // so a client with several must always send it here.
-            let registered: Option<(String,)> = sqlx::query_as(&*crate::db::sql(
-                "SELECT redirect_uris FROM oauth_clients WHERE id = ?",
-            ))
-            .bind(&grant_client)
-            .fetch_optional(&mut *tx)
-            .await?;
-            let several = registered
-                .and_then(|(uris,)| serde_json::from_str::<Vec<String>>(&uris).ok())
-                .is_some_and(|uris| uris.len() > 1);
+            let (redirect_uri, challenge, scope, expires_at, explicit) = row.ok_or_else(invalid)?;
             let error = if expires_at <= now_iso() {
                 Some(invalid())
             } else if grant_client != client_id {
@@ -1030,7 +1028,8 @@ pub async fn token(
                 ))
             } else if get("redirect_uri").is_some_and(|r| r != redirect_uri) {
                 Some(OAuthError::bad("invalid_grant", "redirect_uri mismatch"))
-            } else if get("redirect_uri").is_none() && several {
+            } else if get("redirect_uri").is_none() && explicit != 0 {
+                // RFC 6749 §4.1.3: named at authorization, so it must be repeated here.
                 Some(OAuthError::bad("invalid_grant", "redirect_uri is required"))
             } else if pkce_challenge(verifier) != challenge {
                 Some(OAuthError::bad("invalid_grant", "PKCE verification failed"))
@@ -1269,6 +1268,17 @@ pub async fn cleanup(st: &AppState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn discovery_urls_trust_forwarded_headers_only_when_configured() {
+        let mut h = HeaderMap::new();
+        h.insert("host", "app.example.test".parse().unwrap());
+        h.insert("x-forwarded-host", "evil.example".parse().unwrap());
+        h.insert("x-forwarded-proto", "http".parse().unwrap());
+        assert_eq!(base_url_from(&h, None, false), "https://app.example.test");
+        assert_eq!(base_url_from(&h, None, true), "http://evil.example");
+        assert_eq!(base_url_from(&h, Some("https://pub.example/"), true), "https://pub.example");
+    }
 
     #[tokio::test]
     async fn cleanup_prunes_only_abandoned_registered_clients() {

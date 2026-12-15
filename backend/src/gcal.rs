@@ -309,7 +309,7 @@ async fn current_setup(st: &AppState, user_id: i64) -> Option<OldSetup> {
 
 /// Best effort: tell Google to stop sending notifications for a watch channel.
 async fn stop_channel(st: &AppState, token: &str, channel_id: &str, resource_id: &str) {
-    if let Err(e) = st
+    match st
         .http
         .post(format!("{CAL_API}/channels/stop"))
         .bearer_auth(token)
@@ -317,7 +317,11 @@ async fn stop_channel(st: &AppState, token: &str, channel_id: &str, resource_id:
         .send()
         .await
     {
-        tracing::warn!("gcal channel stop failed: {e}");
+        Ok(res) if res.status().is_success() => {}
+        // 404: already gone (expired), which is what we wanted.
+        Ok(res) if res.status() == reqwest::StatusCode::NOT_FOUND => {}
+        Ok(res) => tracing::warn!("gcal channel {channel_id} stop rejected: {}", res.status()),
+        Err(e) => tracing::warn!("gcal channel {channel_id} stop failed: {e}"),
     }
 }
 
@@ -690,12 +694,16 @@ async fn start_watch(st: &AppState, user_id: i64) -> GRes<()> {
     }
     let (token, cal, _) = access_token(st, user_id).await?;
     let previous: Option<(Option<String>, Option<String>)> = sqlx::query_as(&*crate::db::sql(
-        "SELECT channel_id, resource_id FROM google_accounts WHERE user_id = ?",
+        "SELECT channel_id, resource_id FROM google_accounts WHERE user_id = ? AND calendar_id = ?",
     ))
     .bind(user_id)
+    .bind(&cal)
     .fetch_optional(&st.db.pool)
     .await
     .map_err(estr)?;
+    let Some((old_channel, old_resource)) = previous else {
+        return Ok(()); // the calendar changed (reconnected) before we started
+    };
     let channel_id = random_token();
     let resp: Value = st
         .http
@@ -724,18 +732,30 @@ async fn start_watch(st: &AppState, user_id: i64) -> GRes<()> {
         .or_else(|| resp["expiration"].as_i64())
         .and_then(chrono::DateTime::from_timestamp_millis)
         .map(|d| d.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string());
-    sqlx::query(&*crate::db::sql(
-        "UPDATE google_accounts SET channel_id = ?, resource_id = ?, channel_expires_at = ? WHERE user_id = ?",
+    // Only if nothing changed meanwhile (a reconnect to another calendar, or another renewal):
+    // otherwise this new channel would be recorded against the wrong setup.
+    let updated = sqlx::query(&*crate::db::sql(
+        "UPDATE google_accounts SET channel_id = ?, resource_id = ?, channel_expires_at = ? \
+         WHERE user_id = ? AND calendar_id = ? \
+         AND (channel_id = ? OR (channel_id IS NULL AND ? IS NULL))",
     ))
     .bind(&channel_id)
     .bind(resource_id)
     .bind(&expires)
     .bind(user_id)
+    .bind(&cal)
+    .bind(&old_channel)
+    .bind(&old_channel)
     .execute(&st.db.pool)
     .await
     .map_err(estr)?;
+    if updated.rows_affected() == 0 {
+        // Lost the race: this channel isn't recorded anywhere, so stop it right away.
+        stop_channel(st, &token, &channel_id, resource_id).await;
+        return Ok(());
+    }
     // The new channel is live: stop the one it replaces so Google stops calling for it.
-    if let Some((Some(old_channel), Some(old_resource))) = previous {
+    if let (Some(old_channel), Some(old_resource)) = (old_channel, old_resource) {
         stop_channel(st, &token, &old_channel, &old_resource).await;
     }
     Ok(())

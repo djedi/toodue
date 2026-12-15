@@ -675,7 +675,8 @@ async fn legacy_public_flow_stays_broad_and_outside_the_sowahabit_scope() {
             &public_code,
             &[
                 ("client_id", "tdc_test"),
-                ("redirect_uri", ""),
+                // Named at authorization, so repeated here (RFC 6749 §4.1.3).
+                ("redirect_uri", "https://example.test/callback"),
                 ("client_secret", ""),
             ],
         )
@@ -716,7 +717,7 @@ async fn legacy_public_flow_stays_broad_and_outside_the_sowahabit_scope() {
 }
 
 #[tokio::test]
-async fn clients_with_several_redirect_uris_must_repeat_theirs_at_exchange() {
+async fn a_redirect_uri_named_at_authorization_must_be_repeated_at_exchange() {
     let st = fixture().await;
     sqlx::query(
         "INSERT INTO oauth_clients (id, name, redirect_uris) VALUES \
@@ -762,5 +763,40 @@ async fn clients_with_several_redirect_uris_must_repeat_theirs_at_exchange() {
     let mut repeated = public.to_vec();
     repeated.push(("redirect_uri", "https://example.test/b"));
     let tokens = body(exchange(&st, &second, &repeated).await).await;
+    assert_eq!(tokens["scope"], "read");
+}
+
+#[tokio::test]
+async fn a_redirect_uri_omitted_at_authorization_may_be_omitted_at_exchange() {
+    let st = fixture().await;
+    // tdc_test registered exactly one redirect URI, so authorize may leave it out.
+    let authorized = start(
+        &st,
+        &[("client_id", "tdc_test"), ("redirect_uri", ""), ("scope", "read"), ("resource", "")],
+    )
+    .await;
+    let id = location(&authorized)
+        .strip_prefix("/connect?request=")
+        .unwrap()
+        .to_string();
+    let callback = decide(
+        State(st.clone()),
+        user(),
+        Path(id),
+        Json(Decision { approve: true, scopes: vec![] }),
+    )
+    .await
+    .unwrap()
+    .0;
+    let code = query_value(str_field(&callback, "redirect_to"), "code");
+    let tokens = body(
+        exchange(
+            &st,
+            &code,
+            &[("client_id", "tdc_test"), ("redirect_uri", ""), ("client_secret", "")],
+        )
+        .await,
+    )
+    .await;
     assert_eq!(tokens["scope"], "read");
 }

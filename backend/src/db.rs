@@ -103,7 +103,45 @@ pub async fn connect(data_dir: &Path) -> Result<Database, sqlx::Error> {
     sqlx::raw_sql(schema).execute(&pool).await?;
     ensure_task_repeat_columns(&pool, kind).await?;
     ensure_oauth_client_authorized(&pool, kind).await?;
+    for table in ["oauth_requests", "oauth_codes"] {
+        ensure_column(&pool, kind, table, "redirect_explicit", "INTEGER NOT NULL DEFAULT 0").await?;
+    }
     Ok(Database { pool, kind })
+}
+
+/// Adds a column to a table from before it existed (no backfill).
+async fn ensure_column(
+    pool: &AnyPool,
+    kind: DbKind,
+    table: &str,
+    column: &str,
+    definition: &str,
+) -> Result<(), sqlx::Error> {
+    let exists: i64 = match kind {
+        DbKind::Postgres => {
+            sqlx::query_scalar(
+                "SELECT COUNT(*) FROM pg_attribute \
+                 WHERE attrelid = to_regclass($1) AND attname = $2 AND NOT attisdropped",
+            )
+            .bind(table)
+            .bind(column)
+            .fetch_one(pool)
+            .await?
+        }
+        DbKind::Sqlite => {
+            sqlx::query_scalar("SELECT COUNT(*) FROM pragma_table_info(?) WHERE name = ?")
+                .bind(table)
+                .bind(column)
+                .fetch_one(pool)
+                .await?
+        }
+    };
+    if exists == 0 {
+        sqlx::query(&format!("ALTER TABLE {table} ADD COLUMN {column} {definition}"))
+            .execute(pool)
+            .await?;
+    }
+    Ok(())
 }
 
 /// Adds `oauth_clients.authorized` to databases created before it existed. Clients that

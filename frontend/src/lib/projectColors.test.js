@@ -10,6 +10,24 @@ test('palette names become real CSS colors', () => {
   assert.equal(projectColor('#12ab9f'), '#12ab9f');
 });
 
+test('valid stored hex colors and inherited object keys', () => {
+  assert.equal(projectColor('#11223344'), '#11223344');
+  assert.equal(projectColor('#abcd'), '#abcd');
+  assert.equal(projectColor('constructor'), 'currentColor');
+  assert.equal(projectColor('__proto__'), 'currentColor');
+});
+
+test('CSS color keywords pass through where the browser knows them', () => {
+  const saved = globalThis.CSS;
+  globalThis.CSS = { supports: (prop, v) => prop === 'color' && v === 'rebeccapurple' };
+  try {
+    assert.equal(projectColor('rebeccapurple'), 'rebeccapurple');
+    assert.equal(projectColor('notacolor'), 'currentColor');
+  } finally {
+    globalThis.CSS = saved;
+  }
+});
+
 test('unknown or unsafe values fall back', () => {
   assert.equal(projectColor(undefined), 'currentColor');
   assert.equal(projectColor('url(x)'), 'currentColor');

@@ -25,11 +25,20 @@ const PALETTE_500 = {
   rose: '#f43f5e'
 };
 
-/** A CSS color for a project's stored color, or `fallback` when it isn't one we recognize. */
+/**
+ * A CSS color for a project's stored color, or `fallback` when it isn't one. Palette names map to
+ * their 500 shade; hex values and plain CSS color keywords (e.g. "rebeccapurple") pass through.
+ * Nothing else is put into a style attribute.
+ */
 export function projectColor(color, fallback = 'currentColor') {
   if (typeof color !== 'string') return fallback;
   const name = color.trim().toLowerCase();
-  if (PALETTE_500[name]) return PALETTE_500[name];
-  if (/^#([0-9a-f]{3}|[0-9a-f]{6})$/i.test(name)) return name;
+  if (Object.hasOwn(PALETTE_500, name)) return PALETTE_500[name];
+  if (/^#([0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})$/.test(name)) return name;
+  if (/^[a-z]{3,30}$/.test(name) && isCssColor(name)) return name;
   return fallback;
+}
+
+function isCssColor(value) {
+  return typeof CSS !== 'undefined' && typeof CSS.supports === 'function' && CSS.supports('color', value);
 }
