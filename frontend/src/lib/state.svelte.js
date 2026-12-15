@@ -314,14 +314,15 @@ let es;
 let sseGen = 0;
 let sseRetry;
 
-export function connectSSE() {
+// `resync`: this replaces a stream that dropped, so events may have been missed meanwhile.
+export function connectSSE({ resync = false } = {}) {
   if (data.offline) return;
   if (es) es.close();
   es = null;
   clearTimeout(sseRetry);
   const gen = ++sseGen;
   if (!isNative) {
-    openEventStream(apiUrl('/events'), gen);
+    openEventStream(apiUrl('/events'), gen, resync);
     return;
   }
   // Native: EventSource can't send the bearer header, so trade it for a one-use, 60-second
@@ -329,7 +330,7 @@ export function connectSSE() {
   api
     .post('/auth/link-token', { path: '/events' })
     .then(({ token }) => {
-      if (gen === sseGen) openEventStream(`${apiUrl('/events')}?link_token=${encodeURIComponent(token)}`, gen);
+      if (gen === sseGen) openEventStream(`${apiUrl('/events')}?link_token=${encodeURIComponent(token)}`, gen, resync);
     })
     .catch(() => retrySSE(gen));
 }
@@ -338,14 +339,21 @@ function retrySSE(gen) {
   if (gen !== sseGen) return; // a newer connection attempt owns the retry timer
   clearTimeout(sseRetry);
   sseRetry = setTimeout(() => {
-    if (gen === sseGen && data.user && !data.offline) connectSSE();
+    if (gen !== sseGen || !data.user) return;
+    // Still offline (say, a failed request marked it): keep trying until it isn't, since the
+    // browser may never fire an "online" event to restart us.
+    if (data.offline) retrySSE(gen);
+    else connectSSE({ resync: true });
   }, 3000);
 }
 
-function openEventStream(url, gen) {
+function openEventStream(url, gen, resync) {
   es = new EventSource(url);
+  let opens = 0;
   es.onopen = () => {
     data.offline = false;
+    // Reopened after a drop (ours or the browser's own reconnect): catch up on what was missed.
+    if (resync || opens++ > 0) refresh().catch(() => {});
   };
   const source = es;
   es.onerror = () => {
