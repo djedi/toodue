@@ -368,16 +368,26 @@ pub async fn remove(
 ) -> ApiResult<Json<Value>> {
     // Deleting locks a whole subtree; a concurrent task move can deadlock with it, and Postgres
     // then aborts one side. Nothing was written, so try again a couple of times.
+    // (The whole delete is one transaction, so a conflict means none of it happened.)
     let mut attempt = 0;
     loop {
         match remove_once(&st, &user, id).await {
-            Err(e) if e.is_retryable() && attempt < 2 => attempt += 1,
-            result => return result,
+            Err(crate::error::StepError::Db(e))
+                if crate::error::is_transaction_conflict(&e) && attempt < 2 =>
+            {
+                tracing::warn!("project delete conflicted, retrying: {e}");
+                attempt += 1;
+            }
+            result => return result.map_err(Into::into),
         }
     }
 }
 
-async fn remove_once(st: &AppState, user: &crate::models::User, id: i64) -> ApiResult<Json<Value>> {
+async fn remove_once(
+    st: &AppState,
+    user: &crate::models::User,
+    id: i64,
+) -> Result<Json<Value>, crate::error::StepError> {
     let row: Option<(i64, i64)> = sqlx::query_as(&*crate::db::sql(
         "SELECT owner_id, is_inbox FROM projects WHERE id = ?",
     ))
@@ -386,10 +396,10 @@ async fn remove_once(st: &AppState, user: &crate::models::User, id: i64) -> ApiR
     .await?;
     let (owner_id, is_inbox) = row.ok_or_else(ApiError::not_found)?;
     if owner_id != user.id {
-        return Err(ApiError::forbidden());
+        return Err(ApiError::forbidden().into());
     }
     if is_inbox != 0 {
-        return Err(ApiError::bad_request("the inbox cannot be deleted"));
+        return Err(ApiError::bad_request("the inbox cannot be deleted").into());
     }
     let mut tx = st.db.pool.begin().await?;
     if st.db.kind == crate::db::DbKind::Sqlite {
@@ -413,7 +423,7 @@ async fn remove_once(st: &AppState, user: &crate::models::User, id: i64) -> ApiR
             .fetch_all(&mut *tx)
             .await?;
     if deleted_projects.is_empty() {
-        return Err(ApiError::not_found()); // deleted by a concurrent request
+        return Err(ApiError::not_found().into()); // deleted by a concurrent request
     }
     if st.db.kind == crate::db::DbKind::Postgres {
         // Lock the subtree so nothing moves in or out until we commit: moving a row out needs
@@ -434,7 +444,7 @@ async fn remove_once(st: &AppState, user: &crate::models::User, id: i64) -> ApiR
                     .fetch_all(&mut *tx)
                     .await?;
             if again.is_empty() {
-                return Err(ApiError::not_found()); // deleted by a concurrent request
+                return Err(ApiError::not_found().into()); // deleted by a concurrent request
             }
             if again == deleted_projects {
                 break;

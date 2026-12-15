@@ -533,6 +533,7 @@ export async function syncOfflineQueue() {
     return;
   }
   data.syncPending = true;
+  const gen = sessionGen;
   let done;
   syncDone = new Promise((r) => (done = r));
   try {
@@ -547,7 +548,8 @@ export async function syncOfflineQueue() {
     else toast(`Could not sync offline changes: ${err.message}`);
     throw err;
   } finally {
-    data.syncPending = false;
+    // Only this session's replay may say syncing is over (another may have started since).
+    if (gen === sessionGen) data.syncPending = false;
     done();
   }
 }
@@ -586,7 +588,10 @@ export async function resolveId(id) {
     // A row created offline, still shown under its temporary id. Let a running replay finish
     // first, so this edit can't overtake older ones still queued for the same task, then use
     // the server id the sync recorded.
+    const gen = sessionGen;
     if (data.syncPending) await syncDone;
+    // Temporary ids restart for every account: never resolve one across a sign-out.
+    if (gen !== sessionGen) throw new Error('Signed out');
     return offlineServerId(id) ?? id;
   }
   const real = await pending;

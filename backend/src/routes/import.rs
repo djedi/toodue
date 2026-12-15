@@ -167,22 +167,6 @@ async fn find_or_create_project(
 }
 
 pub async fn backup(
-    state: State<AppState>,
-    user: AuthUser,
-    multipart: Multipart,
-) -> ApiResult<Json<Value>> {
-    // The import writes as it goes, so a database conflict partway isn't safely retryable:
-    // don't tell the client to simply try again (it would duplicate what already went in).
-    backup_inner(state, user, multipart).await.map_err(|e| {
-        if e.is_retryable() {
-            ApiError::internal("the import stopped partway; check what was imported before trying again")
-        } else {
-            e
-        }
-    })
-}
-
-async fn backup_inner(
     State(st): State<AppState>,
     AuthUser(user): AuthUser,
     mut multipart: Multipart,
@@ -213,14 +197,10 @@ async fn backup_inner(
         let mut csv_files: Vec<(String, String)> = Vec::new();
         // Count entries from the raw central directory before the zip crate parses (and
         // allocates for) every one of them; its own count collapses duplicate names.
-        match zip_entry_count(&bytes) {
-            Some(n) if n <= MAX_IMPORT_ZIP_ENTRIES as u64 => {}
-            Some(_) => return Err(ApiError::bad_request("backup contains too many files")),
-            None => {
-                return Err(ApiError::bad_request(
-                    "that doesn't look like a compatible task backup (.zip)",
-                ))
-            }
+        // (A record this can't read is left for the zip crate to judge; that work is bounded
+        // by the upload size and runs on the blocking pool.)
+        if zip_entry_count(&bytes).is_some_and(|n| n > MAX_IMPORT_ZIP_ENTRIES as u64) {
+            return Err(ApiError::bad_request("backup contains too many files"));
         }
         let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|_| {
             ApiError::bad_request("that doesn't look like a compatible task backup (.zip)")
