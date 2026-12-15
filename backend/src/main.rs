@@ -521,6 +521,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn project_list_includes_each_projects_members() {
+        let st = state().await;
+        sqlx::raw_sql(
+            "INSERT INTO users (id, email, name, password_hash, ics_token) VALUES (2, 'b@example.test', 'Bea', 'x', 'b'), (3, 'c@example.test', 'Cy', 'x', 'c');
+             INSERT INTO projects (id, name, owner_id) VALUES (10, 'Mine', 1), (20, 'Shared', 2), (30, 'Not mine', 3);
+             INSERT INTO project_members (project_id, user_id, role) VALUES
+               (10, 1, 'owner'), (20, 2, 'owner'), (20, 1, 'member'), (30, 3, 'owner');",
+        )
+        .execute(&st.db.pool)
+        .await
+        .unwrap();
+        let req = Request::builder()
+            .uri("/api/projects")
+            .header("cookie", "toodue_session=sess")
+            .body(Body::empty())
+            .unwrap();
+        let res = router(st).oneshot(req).await.unwrap();
+        let body = axum::body::to_bytes(res.into_body(), 1 << 16).await.unwrap();
+        let list: Vec<serde_json::Value> = serde_json::from_slice(&body).unwrap();
+        let members = |id: i64| -> Vec<String> {
+            list.iter()
+                .find(|p| p["id"] == id)
+                .unwrap()["members"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|m| m["name"].as_str().unwrap().to_string())
+                .collect()
+        };
+        assert_eq!(members(10), ["A"]);
+        assert_eq!(members(20), ["Bea", "A"]); // owner first, then by name
+        assert!(list.iter().all(|p| p["id"] != 30));
+    }
+
+    #[tokio::test]
     async fn api_keys_are_refused_on_account_routes_but_work_on_resources() {
         let app = router(state().await);
         let key = ("authorization", "Bearer tdue_testkey");

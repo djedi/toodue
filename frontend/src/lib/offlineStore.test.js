@@ -12,6 +12,7 @@ import {
   queueTaskDelete,
   queueProjectDelete,
   queueProjectPatch,
+  queueProjectReorder,
   replayQueuedOperations,
   clearOfflineState
 } from './offlineStore.js';
@@ -409,4 +410,90 @@ test('completing an unsynced parent keeps its subtasks and completes it after cr
   queueTaskCreate(createOfflineTask({ project_id: 1, parent_id: -1, name: 'Sub' }, { userId: 7, tempId: -2 }), storage);
   queueTaskPatch(-1, { completed: true, completed_on: '2026-12-14' }, storage);
   assert.deepEqual(queued(storage).map((op) => op.type), ['task.create', 'task.create', 'task.patch']);
+});
+
+test('an offline reorder replays as one reorder request with resolved ids', async () => {
+  const storage = createMemoryStorage();
+  queueProjectCreate(createOfflineProject({ name: 'New' }, { userId: 7, tempId: -3 }), storage);
+  queueProjectReorder(
+    [
+      { id: 5, parent_id: null, sort_order: 0, name: 'ignored' },
+      { id: -3, parent_id: 5, sort_order: 1 }
+    ],
+    storage
+  );
+  const sent = [];
+  await replayQueuedOperations(
+    { request: async (m, path, body) => (sent.push([m, path, body]), m === 'POST' && path === '/projects' ? { id: 9 } : {}) },
+    storage
+  );
+  assert.deepEqual(sent.at(-1), [
+    'POST',
+    '/projects/reorder',
+    { items: [{ id: 5, parent_id: null, sort_order: 0 }, { id: 9, parent_id: 5, sort_order: 1 }] }
+  ]);
+});
+
+test('a reorder queued as PATCHes by an older version replays as reorders', async () => {
+  const storage = createMemoryStorage();
+  storage.setItem(
+    'toodue.offline.queue.v1',
+    JSON.stringify([{ type: 'project.patch', id: 4, body: { id: 4, parent_id: 2, sort_order: 3 } }])
+  );
+  const sent = [];
+  await replayQueuedOperations({ request: async (m, path, body) => (sent.push([m, path, body]), {}) }, storage);
+  assert.deepEqual(sent, [['POST', '/projects/reorder', { items: [{ id: 4, parent_id: 2, sort_order: 3 }] }]]);
+});
+
+test('a large offline reorder is sent in batches the server accepts', async () => {
+  const storage = createMemoryStorage();
+  const items = Array.from({ length: 1201 }, (_, i) => ({ id: i + 1, parent_id: null, sort_order: i }));
+  queueProjectReorder(items, storage);
+  const sizes = [];
+  await replayQueuedOperations({ request: async (m, path, body) => (sizes.push(body.items.length), {}) }, storage);
+  assert.deepEqual(sizes, [500, 500, 201]);
+});
+
+test('a large reorder interrupted mid-way resumes after the last accepted batch', async () => {
+  const storage = createMemoryStorage();
+  const items = Array.from({ length: 1100 }, (_, i) => ({ id: i + 1, parent_id: null, sort_order: i }));
+  queueProjectReorder(items, storage);
+  let calls = 0;
+  await assert.rejects(
+    replayQueuedOperations(
+      { request: async () => (++calls === 2 ? Promise.reject(new Error('offline')) : {}) },
+      storage
+    ),
+    /offline/
+  );
+  const firsts = [];
+  await replayQueuedOperations({ request: async (m, path, body) => (firsts.push(body.items[0].id), {}) }, storage);
+  assert.deepEqual(firsts, [501, 1001]);
+});
+
+test('reordering an unsynced project among its siblings still lets deleting it discard everything', () => {
+  const storage = createMemoryStorage();
+  queueProjectCreate(createOfflineProject({ name: 'Temp' }, { userId: 7, tempId: -60 }), storage);
+  queueProjectReorder([{ id: 5, parent_id: null, sort_order: 0 }, { id: -60, parent_id: null, sort_order: 1 }], storage);
+  queueProjectDelete(-60, storage);
+  assert.deepEqual(queued(storage), [{ type: 'project.reorder', items: [{ id: 5, parent_id: null, sort_order: 0 }] }]);
+});
+
+test('a reorder the server rejects as stale is skipped so later work still syncs', async () => {
+  const storage = createMemoryStorage();
+  queueProjectReorder([{ id: 1, parent_id: null, sort_order: 0 }], storage);
+  queueTaskPatch(8, { name: 'after' }, storage);
+  const sent = [];
+  await replayQueuedOperations(
+    {
+      request: async (m, path, body) => {
+        sent.push(`${m} ${path}`);
+        if (path === '/projects/reorder') throw Object.assign(new Error('forbidden'), { status: 403 });
+        return {};
+      }
+    },
+    storage
+  );
+  assert.deepEqual(sent, ['POST /projects/reorder', 'PATCH /tasks/8']);
+  assert.deepEqual(queued(storage), []);
 });

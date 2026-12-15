@@ -104,9 +104,25 @@ pub async fn list(State(st): State<AppState>, AuthUser(user): AuthUser) -> ApiRe
         .fetch_all(&st.db.pool)
         .await?;
 
+    // Every member of every one of the user's projects in one query, grouped below (in the
+    // same order members_of uses).
+    let all_members = sqlx::query_as::<_, Member>(&*crate::db::sql(
+        "SELECT u.id, u.name, u.email, m.role, m.project_id FROM project_members m \
+         JOIN users u ON u.id = m.user_id \
+         WHERE m.project_id IN (SELECT project_id FROM project_members WHERE user_id = ?) \
+         ORDER BY m.project_id, m.role DESC, u.name",
+    ))
+    .bind(user.id)
+    .fetch_all(&st.db.pool)
+    .await?;
+    let mut by_project: HashMap<i64, Vec<Member>> = HashMap::new();
+    for m in all_members {
+        by_project.entry(m.project_id).or_default().push(m);
+    }
+
     let mut out = Vec::with_capacity(projects.len());
     for p in &projects {
-        let members = members_of(&st.db.pool, p.id).await?;
+        let members = by_project.remove(&p.id).unwrap_or_default();
         let mut v = serde_json::to_value(p).unwrap();
         v["members"] = serde_json::to_value(&members).unwrap();
         out.push(v);
