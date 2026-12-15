@@ -1,12 +1,13 @@
 import { mount } from 'svelte';
 import './app.css';
 import App from './App.svelte';
-import { initSessionToken, isMobileNative, isNative } from './lib/native.js';
+import { initSessionToken, isMobileNative, isNative, isTauri } from './lib/native.js';
 
 import { applyDisplaySize, readDisplaySize } from './lib/displaySize.js';
 
 // Apply before mounting, including auth screens and native tablet layouts.
 document.documentElement.dataset.native = String(isMobileNative);
+if (isTauri) document.documentElement.dataset.desktopApp = '';
 applyDisplaySize(readDisplaySize());
 
 // Native shells ship the assets in the app bundle; no service worker needed.

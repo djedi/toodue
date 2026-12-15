@@ -110,6 +110,11 @@ export async function openApiLink(event, path, post) {
   event.preventDefault();
   const { token } = await post('/auth/link-token', { path });
   const url = apiUrl(path) + '?link_token=' + encodeURIComponent(token);
-  if (isTauri) await invoke('open_external', { url });
+  if (isTauri) {
+    // Tauri rejects with a plain string; callers expect an Error.
+    await invoke('open_external', { url }).catch((err) => {
+      throw err instanceof Error ? err : new Error(String(err));
+    });
+  }
   else window.location.href = url;
 }

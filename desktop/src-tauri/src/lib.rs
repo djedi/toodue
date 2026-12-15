@@ -66,7 +66,8 @@ fn write_token(api: &str, token: Option<String>) -> Result<(), String> {
 /// Opens an http(s) URL in the default browser (downloads, Google connect).
 #[tauri::command]
 fn open_external(app: AppHandle, url: String) -> Result<(), String> {
-    if !(url.starts_with("https://") || url.starts_with("http://")) {
+    let scheme = url.split_once(':').map(|(s, _)| s.to_ascii_lowercase()).unwrap_or_default();
+    if scheme != "https" && scheme != "http" {
         return Err("only http(s) links can be opened".into());
     }
     app.opener().open_url(url, None::<&str>).map_err(|e| e.to_string())
