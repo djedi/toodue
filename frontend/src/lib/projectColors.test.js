@@ -19,10 +19,12 @@ test('valid stored hex colors and inherited object keys', () => {
 
 test('CSS color keywords pass through where the browser knows them', () => {
   const saved = globalThis.CSS;
-  globalThis.CSS = { supports: (prop, v) => prop === 'color' && v === 'rebeccapurple' };
+  globalThis.CSS = { supports: (prop, v) => prop === 'color' && ['rebeccapurple', 'rgb(12 34 56)', 'red;x'].includes(v) };
   try {
     assert.equal(projectColor('rebeccapurple'), 'rebeccapurple');
+    assert.equal(projectColor('rgb(12 34 56)'), 'rgb(12 34 56)');
     assert.equal(projectColor('notacolor'), 'currentColor');
+    assert.equal(projectColor('red;x'), 'currentColor'); // never into a style attribute
   } finally {
     globalThis.CSS = saved;
   }

@@ -27,15 +27,18 @@ const PALETTE_500 = {
 
 /**
  * A CSS color for a project's stored color, or `fallback` when it isn't one. Palette names map to
- * their 500 shade; hex values and plain CSS color keywords (e.g. "rebeccapurple") pass through.
- * Nothing else is put into a style attribute.
+ * their 500 shade; hex values and other colors the browser accepts pass through. Nothing else is
+ * put into a style attribute.
  */
 export function projectColor(color, fallback = 'currentColor') {
   if (typeof color !== 'string') return fallback;
   const name = color.trim().toLowerCase();
-  if (Object.hasOwn(PALETTE_500, name)) return PALETTE_500[name];
+  // hasOwnProperty, not Object.hasOwn: the iOS app still supports Safari 15.0-15.3.
+  if (Object.prototype.hasOwnProperty.call(PALETTE_500, name)) return PALETTE_500[name];
   if (/^#([0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})$/.test(name)) return name;
-  if (/^[a-z]{3,30}$/.test(name) && isCssColor(name)) return name;
+  // Keywords and functional colors ("rebeccapurple", "rgb(12 34 56)") the browser accepts.
+  // The character set keeps anything that could break out of the style attribute out.
+  if (/^[a-z0-9#(),.%\s/+-]{3,60}$/.test(name) && isCssColor(name)) return name;
   return fallback;
 }
 

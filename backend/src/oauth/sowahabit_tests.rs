@@ -800,3 +800,37 @@ async fn a_redirect_uri_omitted_at_authorization_may_be_omitted_at_exchange() {
     .await;
     assert_eq!(tokens["scope"], "read");
 }
+
+#[tokio::test]
+async fn a_single_uri_client_that_named_its_redirect_must_repeat_it() {
+    let st = fixture().await;
+    let authorized = start(
+        &st,
+        &[
+            ("client_id", "tdc_test"),
+            ("redirect_uri", "https://example.test/callback"),
+            ("scope", "read"),
+            ("resource", ""),
+        ],
+    )
+    .await;
+    let id = location(&authorized)
+        .strip_prefix("/connect?request=")
+        .unwrap()
+        .to_string();
+    let callback = decide(
+        State(st.clone()),
+        user(),
+        Path(id),
+        Json(Decision { approve: true, scopes: vec![] }),
+    )
+    .await
+    .unwrap()
+    .0;
+    let code = query_value(str_field(&callback, "redirect_to"), "code");
+    failure(
+        exchange(&st, &code, &[("client_id", "tdc_test"), ("redirect_uri", ""), ("client_secret", "")]).await,
+        "invalid_grant",
+    )
+    .await;
+}

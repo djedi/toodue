@@ -258,10 +258,11 @@ pub async fn callback(
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
-    if let Some(old) = old {
-        if old.calendar_id != calendar_id {
-            remove_setup(&st, old).await;
-        }
+    // Clean up the old calendar in the background, independent of this request and of the new
+    // calendar's first sync below.
+    if let Some(old) = old.filter(|old| old.calendar_id != calendar_id) {
+        let st = st.clone();
+        tokio::spawn(async move { remove_setup(&st, old).await });
     }
 
     let st2 = st.clone();
@@ -747,8 +748,15 @@ async fn start_watch(st: &AppState, user_id: i64) -> GRes<()> {
     .bind(&old_channel)
     .bind(&old_channel)
     .execute(&st.db.pool)
-    .await
-    .map_err(estr)?;
+    .await;
+    let updated = match updated {
+        Ok(updated) => updated,
+        Err(e) => {
+            // Couldn't record it, so nothing would ever stop it: stop it now.
+            stop_channel(st, &token, &channel_id, resource_id).await;
+            return Err(estr(e));
+        }
+    };
     if updated.rows_affected() == 0 {
         // Lost the race: this channel isn't recorded anywhere, so stop it right away.
         stop_channel(st, &token, &channel_id, resource_id).await;
