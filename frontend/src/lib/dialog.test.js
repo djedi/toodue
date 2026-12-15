@@ -37,3 +37,8 @@ test('task rows keep the complete button outside the open-task button', () => {
   assert.ok(check > 0 && open > check, 'complete button comes before (not inside) the row button');
   assert.doesNotMatch(source.slice(open, source.indexOf('</li>')), /<button[^>]*task-check/);
 });
+
+test('disclosure summaries are part of the tab order', () => {
+  const source = readFileSync(new URL('./dialog.js', import.meta.url), 'utf8');
+  assert.match(source, /details > summary/);
+});

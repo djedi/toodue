@@ -4,7 +4,28 @@
 // focus returns to whatever had it before, if that's still on the page.
 
 const FOCUSABLE =
-  'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"]), [contenteditable="true"]';
+  'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), details > summary:first-of-type, [tabindex]:not([tabindex="-1"]), [contenteditable="true"]';
+
+// Safari doesn't focus a button when it's clicked, so remember what was pressed last: that's
+// the dialog's opener when focus is still on the page body.
+let lastPressed = null;
+let lastPressedAt = 0;
+if (typeof document !== 'undefined') {
+  document.addEventListener(
+    'pointerdown',
+    (e) => {
+      lastPressed = e.target instanceof Element ? e.target.closest(FOCUSABLE) : null;
+      lastPressedAt = Date.now();
+    },
+    true
+  );
+}
+
+function openerOf() {
+  const active = document.activeElement;
+  if (active && active !== document.body) return active;
+  return Date.now() - lastPressedAt < 1000 ? lastPressed : active;
+}
 
 export function focusableIn(node) {
   return [...node.querySelectorAll(FOCUSABLE)].filter(
@@ -24,13 +45,14 @@ export function trapTarget(items, active, shift) {
 }
 
 export function dialog(node) {
-  const opener = document.activeElement;
+  const opener = openerOf();
+  // The dialog itself is the fallback focus target (say, while every control is disabled).
+  if (!node.hasAttribute('tabindex')) node.setAttribute('tabindex', '-1');
 
   queueMicrotask(() => {
     if (!node.isConnected || node.contains(document.activeElement)) return;
     const target =
       node.querySelector('[autofocus], [data-autofocus]') ?? focusableIn(node)[0] ?? node;
-    if (target === node && !node.hasAttribute('tabindex')) node.setAttribute('tabindex', '-1');
     target.focus({ preventScroll: true });
   });
 
