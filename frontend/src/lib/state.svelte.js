@@ -1,6 +1,6 @@
 import { api, request, setUnauthorizedHandler, isOfflineError } from './api.js';
 import { todayStr } from './dates.js';
-import { apiUrl, setSessionToken } from './native.js';
+import { apiUrl, isNative, setSessionToken } from './native.js';
 import {
   clearOfflineState,
   createOfflineProject,
@@ -311,15 +311,45 @@ export async function refreshTemplates() {
 
 let es;
 
+let sseGen = 0;
+let sseRetry;
+
 export function connectSSE() {
   if (data.offline) return;
   if (es) es.close();
-  es = new EventSource(apiUrl('/events', { withToken: true }));
+  es = null;
+  clearTimeout(sseRetry);
+  const gen = ++sseGen;
+  if (!isNative) {
+    openEventStream(apiUrl('/events'), gen);
+    return;
+  }
+  // Native: EventSource can't send the bearer header, so trade it for a one-use, 60-second
+  // link token for this one connection (never the session token itself in the URL).
+  api
+    .post('/auth/link-token', { path: '/events' })
+    .then(({ token }) => {
+      if (gen === sseGen) openEventStream(`${apiUrl('/events')}?link_token=${encodeURIComponent(token)}`, gen);
+    })
+    .catch(() => retrySSE(gen));
+}
+
+function retrySSE(gen) {
+  clearTimeout(sseRetry);
+  sseRetry = setTimeout(() => {
+    if (gen === sseGen && data.user && !data.offline) connectSSE();
+  }, 3000);
+}
+
+function openEventStream(url, gen) {
+  es = new EventSource(url);
   es.onopen = () => {
     data.offline = false;
   };
   es.onerror = () => {
     if (typeof navigator !== 'undefined' && navigator.onLine === false) markOffline();
+    // A link token works once: when the browser's own reconnect is refused, get a new one.
+    else if (isNative && es?.readyState === EventSource.CLOSED) retrySSE(gen);
   };
   es.onmessage = (e) => {
     if (!e.data || e.data === 'ping') return;
@@ -337,6 +367,8 @@ export function connectSSE() {
 export function disconnectSSE() {
   if (es) es.close();
   es = null;
+  sseGen++;
+  clearTimeout(sseRetry);
 }
 
 function upsert(list, item) {
