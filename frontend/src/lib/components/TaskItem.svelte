@@ -292,7 +292,7 @@
     ontouchend={onTouchEnd}
     ontouchcancel={onTouchEnd}
     style="transform: translateX({offset}px); transition: {dragging ? 'none' : 'transform 180ms ease'}; touch-action: pan-y pinch-zoom; -webkit-touch-callout: none; -webkit-user-select: none"
-    class="task-surface group relative flex w-full gap-3 border-b border-zinc-100 px-1 dark:border-zinc-800/70 {selected
+    class="task-surface group relative flex w-full border-b border-zinc-100 px-1 dark:border-zinc-800/70 {selected
       ? 'bg-brand-50 dark:bg-brand-950/40'
       : 'bg-white dark:bg-zinc-950'}"
   >
@@ -315,7 +315,7 @@
       aria-keyshortcuts="Enter E X T Shift+T 1 2 3 4 #"
       onkeydown={rowKeydown}
       aria-pressed={ui.selecting ? selected : undefined}
-      class="task-row flex min-w-0 flex-1 cursor-pointer gap-3 py-2.5 text-left"
+      class="task-row flex min-w-0 flex-1 cursor-pointer gap-3 py-2.5 text-left {ui.selecting ? '' : 'pl-3'}"
     >
     {#if ui.selecting}
       <span

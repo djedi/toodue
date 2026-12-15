@@ -11,14 +11,13 @@ const FOCUSABLE =
 let lastPressed = null;
 let lastPressedAt = 0;
 if (typeof document !== 'undefined') {
-  document.addEventListener(
-    'pointerdown',
-    (e) => {
-      lastPressed = e.target instanceof Element ? e.target.closest(FOCUSABLE) : null;
-      lastPressedAt = Date.now();
-    },
-    true
-  );
+  // On click (fired on release, before the control's own handler), so a long press still counts.
+  const remember = (e) => {
+    lastPressed = e.target instanceof Element ? e.target.closest(FOCUSABLE) : null;
+    lastPressedAt = Date.now();
+  };
+  document.addEventListener('pointerdown', remember, true);
+  document.addEventListener('click', remember, true);
 }
 
 function openerOf() {
@@ -33,15 +32,15 @@ export function focusableIn(node) {
   );
 }
 
-/** Where Tab from `active` should go inside `items`, or null to let the browser handle it. */
+/**
+ * Where Tab from `active` goes inside `items` (wrapping). Always decided here rather than left to
+ * the browser, whose own order can skip controls (Safari's "tab to links" setting, for one).
+ */
 export function trapTarget(items, active, shift) {
   if (!items.length) return 'self';
-  const first = items[0];
-  const last = items[items.length - 1];
-  const inside = items.includes(active);
-  if (shift && (active === first || !inside)) return last;
-  if (!shift && (active === last || !inside)) return first;
-  return null;
+  const i = items.indexOf(active);
+  if (i === -1) return shift ? items[items.length - 1] : items[0];
+  return items[(i + (shift ? -1 : 1) + items.length) % items.length];
 }
 
 export function dialog(node) {
@@ -57,26 +56,36 @@ export function dialog(node) {
   });
 
   function onkeydown(e) {
-    if (e.key !== 'Tab') return;
+    // Bubble phase, so a control that uses Tab itself (accepting a suggestion) goes first.
+    if (e.key !== 'Tab' || e.defaultPrevented) return;
     // A dialog opened on top of this one (e.g. a date picker over a task) handles its own Tab.
     const dialogs = document.querySelectorAll('[role="dialog"]');
     const top = dialogs[dialogs.length - 1] ?? null;
     if (top && top !== node && !node.contains(top)) return;
     const target = trapTarget(focusableIn(node), document.activeElement, e.shiftKey);
-    if (!target) return;
     e.preventDefault();
     (target === 'self' ? node : target).focus();
   }
 
-  document.addEventListener('keydown', onkeydown, true);
+  document.addEventListener('keydown', onkeydown);
   return {
     destroy() {
-      document.removeEventListener('keydown', onkeydown, true);
+      document.removeEventListener('keydown', onkeydown);
       const active = document.activeElement;
       const lost = !active || active === document.body || node.contains(active) || !active.isConnected;
       if (lost && opener instanceof HTMLElement && opener.isConnected) {
-        // After this dialog is gone from the page.
-        queueMicrotask(() => opener.focus({ preventScroll: true }));
+        // After this dialog is gone from the page. If the opener is disabled for a moment (say,
+        // a toolbar busy applying what the dialog chose), wait for it to come back.
+        let tries = 0;
+        const restore = () => {
+          if (!opener.isConnected || (document.activeElement && document.activeElement !== document.body)) return;
+          if (opener.matches(':disabled') && tries++ < 60) {
+            setTimeout(restore, 50);
+            return;
+          }
+          opener.focus({ preventScroll: true });
+        };
+        queueMicrotask(restore);
       }
     }
   };
