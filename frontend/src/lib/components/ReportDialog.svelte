@@ -1,4 +1,5 @@
 <script>
+  import { dialog } from '../dialog.js';
   import { data, reportContent, blockUser, toast, mutationSession, sessionValid } from '../state.svelte.js';
   import { X } from '@lucide/svelte';
 
@@ -82,6 +83,7 @@
 >
   <div
     role="dialog"
+    use:dialog
     aria-modal="true"
     aria-labelledby="report-dialog-title"
     class="max-h-[90dvh] w-full overflow-y-auto overscroll-contain rounded-t-2xl bg-white p-5 shadow-xl sm:max-w-md sm:rounded-2xl dark:bg-zinc-900"

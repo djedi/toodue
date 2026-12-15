@@ -1,4 +1,5 @@
 <script>
+  import { dialog } from '../dialog.js';
   import { api } from '../api.js';
   import { apiKeyCreatedMessage, maskApiKey } from '../apiKeys.js';
   import { summarizeScope } from '../oauth.js';
@@ -234,6 +235,7 @@
 >
   <div
     role="dialog"
+    use:dialog
     aria-modal="true"
     aria-labelledby="settings-title"
     class="max-h-[92dvh] w-full overflow-y-auto rounded-t-2xl bg-white p-5 shadow-xl sm:max-w-md sm:rounded-2xl dark:bg-zinc-900"

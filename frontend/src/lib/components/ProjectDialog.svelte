@@ -1,4 +1,5 @@
 <script>
+  import { dialog } from '../dialog.js';
   import {
     data,
     updateProject,
@@ -100,6 +101,7 @@
 >
   <div
     role="dialog"
+    use:dialog
     aria-modal="true"
     aria-labelledby="project-dialog-title"
     class="w-full rounded-t-2xl bg-white p-5 shadow-xl sm:max-w-md sm:rounded-2xl dark:bg-zinc-900"

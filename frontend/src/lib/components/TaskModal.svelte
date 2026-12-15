@@ -1,4 +1,5 @@
 <script>
+  import { dialog } from '../dialog.js';
   import { apiUrl, openApiLink } from '../native.js';
   import { api } from '../api.js';
   import {
@@ -277,6 +278,7 @@
 >
   <div
     role="dialog"
+    use:dialog
     aria-modal="true"
     aria-label="Task details"
     class="flex w-full flex-col overflow-hidden bg-white sm:max-h-[85vh] sm:max-w-2xl sm:rounded-2xl sm:shadow-xl dark:bg-zinc-900"

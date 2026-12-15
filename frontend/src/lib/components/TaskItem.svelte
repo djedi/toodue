@@ -283,25 +283,40 @@
       <Trash2 size={20} />
     </button>
   {/if}
+  <!-- The swipe surface holds two sibling controls (complete, open), never one inside the other. -->
   <div
-    role="button"
-    tabindex="0"
-    onclick={open}
-    bind:this={rowEl}
-    data-task-row
-    aria-keyshortcuts="E X T Shift+T 1 2 3 4 #"
-    onkeydown={rowKeydown}
+    role="presentation"
     oncontextmenu={(e) => holdTimer && e.preventDefault()}
-    aria-pressed={ui.selecting ? selected : undefined}
     ontouchstart={onTouchStart}
     ontouchmove={onTouchMove}
     ontouchend={onTouchEnd}
     ontouchcancel={onTouchEnd}
     style="transform: translateX({offset}px); transition: {dragging ? 'none' : 'transform 180ms ease'}; touch-action: pan-y pinch-zoom; -webkit-touch-callout: none; -webkit-user-select: none"
-    class="task-row group relative flex w-full cursor-pointer gap-3 border-b border-zinc-100 px-1 py-2.5 text-left dark:border-zinc-800/70 {selected
+    class="task-surface group relative flex w-full gap-3 border-b border-zinc-100 px-1 dark:border-zinc-800/70 {selected
       ? 'bg-brand-50 dark:bg-brand-950/40'
       : 'bg-white dark:bg-zinc-950'}"
   >
+    {#if !ui.selecting}
+      <button aria-label={done ? 'Mark incomplete' : 'Complete task'} onclick={toggle} class="task-check my-2.5 {checkColors[task.priority]} {done ? 'bg-current/10' : ''}">
+        {#if done}
+          <Check size={13} strokeWidth={3} />
+        {:else}
+          <span class="opacity-0 transition group-hover:opacity-60"><Check size={13} strokeWidth={3} /></span>
+        {/if}
+      </button>
+    {/if}
+
+    <div
+      role="button"
+      tabindex="0"
+      onclick={open}
+      bind:this={rowEl}
+      data-task-row
+      aria-keyshortcuts="Enter E X T Shift+T 1 2 3 4 #"
+      onkeydown={rowKeydown}
+      aria-pressed={ui.selecting ? selected : undefined}
+      class="task-row flex min-w-0 flex-1 cursor-pointer gap-3 py-2.5 text-left"
+    >
     {#if ui.selecting}
       <span
         aria-hidden="true"
@@ -311,16 +326,7 @@
       >
         {#if selected}<Check size={13} strokeWidth={3} />{/if}
       </span>
-    {:else}
-      <button aria-label={done ? 'Mark incomplete' : 'Complete task'} onclick={toggle} class="task-check {checkColors[task.priority]} {done ? 'bg-current/10' : ''}">
-        {#if done}
-          <Check size={13} strokeWidth={3} />
-        {:else}
-          <span class="opacity-0 transition group-hover:opacity-60"><Check size={13} strokeWidth={3} /></span>
-        {/if}
-      </button>
     {/if}
-
     <div class="min-w-0 flex-1">
       <div class="text-sm leading-snug {done ? 'text-zinc-400 line-through' : ''}">
         {task.name}
@@ -375,13 +381,15 @@
         </div>
       {/if}
     </div>
+    </div>
   </div>
 </li>
 
 <style>
-  /* Keyboard highlight: a brand outline plus a soft tint, clear without shifting layout. */
+  /* Keyboard highlight on the whole row (checkbox included): a brand outline plus a soft tint,
+     clear without shifting layout. */
   .task-row:focus { outline: none; }
-  .task-row:focus-visible {
+  .task-surface:has(.task-row:focus-visible) {
     background: color-mix(in oklab, var(--color-brand-500) 8%, transparent);
     box-shadow: inset 0 0 0 2px var(--color-brand-500);
     border-radius: 0.5rem;

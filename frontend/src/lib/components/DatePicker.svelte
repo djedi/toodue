@@ -1,4 +1,5 @@
 <script>
+  import { dialog } from '../dialog.js';
   import {
     quickOptions,
     monthStarts,
@@ -73,6 +74,7 @@
 >
   <div
     role="dialog"
+    use:dialog
     aria-modal="true"
     aria-labelledby="date-picker-title"
     class="flex max-h-[88vh] w-full flex-col overflow-hidden rounded-t-2xl bg-white shadow-xl sm:max-h-[80vh] sm:max-w-sm sm:rounded-2xl dark:bg-zinc-900"
