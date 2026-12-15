@@ -561,6 +561,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn native_event_stream_opens_with_a_one_use_link_token() {
+        let app = router(state().await);
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/auth/link-token")
+            .header("authorization", "Bearer sess")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"path":"/events"}"#))
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(res.into_body(), 4096).await.unwrap();
+        let token = serde_json::from_slice::<serde_json::Value>(&body).unwrap()["token"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let open = |token: String| {
+            let app = app.clone();
+            async move {
+                let req = Request::builder()
+                    .uri(format!("/api/events?link_token={token}"))
+                    .body(Body::empty())
+                    .unwrap();
+                app.oneshot(req).await.unwrap().status()
+            }
+        };
+        assert_eq!(open(token.clone()).await, StatusCode::OK);
+        assert_eq!(open(token).await, StatusCode::UNAUTHORIZED); // spent
+    }
+
+    #[tokio::test]
     async fn api_keys_are_refused_on_account_routes_but_work_on_resources() {
         let app = router(state().await);
         let key = ("authorization", "Bearer tdue_testkey");

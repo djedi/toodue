@@ -26,13 +26,10 @@ export function setSessionToken(token) {
   } catch {}
 }
 
-// Absolute URL for an API path, for places that can't go through request().
-// withToken appends the session token; only for in-app use (the SSE stream).
-export function apiUrl(path, { withToken = false } = {}) {
-  const url = API_BASE + '/api' + path;
-  const token = withToken && sessionToken();
-  if (!token) return url;
-  return url + (url.includes('?') ? '&' : '?') + 'access_token=' + encodeURIComponent(token);
+// Absolute URL for an API path, for places that can't go through request(). Never put the
+// session token in a URL (it would end up in logs): use a one-use link token instead.
+export function apiUrl(path) {
+  return API_BASE + '/api' + path;
 }
 
 // Click handler for links to authenticated API URLs (downloads, OAuth redirects).

@@ -98,8 +98,9 @@ pub(crate) async fn user_from_bearer(
 }
 
 /// Native (Capacitor) clients can't use the cookie cross-origin, so they send
-/// their session token as a bearer header. EventSource can't set headers, so
-/// the in-app SSE stream also accepts it as `?access_token=`.
+/// their session token as a bearer header. EventSource can't set headers: current
+/// builds open the SSE stream with a one-use `?link_token=`; `?access_token=` is
+/// still accepted for builds released before that.
 fn native_session_token(parts: &Parts) -> Option<String> {
     if let Some(token) = bearer_token(&parts.headers) {
         return Some(token);
@@ -126,7 +127,9 @@ pub type LinkTokens = Arc<Mutex<HashMap<String, (i64, i64, String)>>>;
 const LINK_TOKEN_SECS: i64 = 60;
 
 fn link_path_allowed(path: &str) -> bool {
-    path == "/google/connect"
+    // "/events": the native app's live-update stream (EventSource can't send headers).
+    path == "/events"
+        || path == "/google/connect"
         || path
             .strip_prefix("/attachments/")
             .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
@@ -882,6 +885,7 @@ mod tests {
     #[test]
     fn link_paths_are_restricted() {
         assert!(link_path_allowed("/google/connect"));
+        assert!(link_path_allowed("/events"));
         assert!(link_path_allowed("/attachments/42"));
         assert!(!link_path_allowed("/attachments/"));
         assert!(!link_path_allowed("/attachments/42/../x"));

@@ -1,6 +1,6 @@
 import { api, request, setUnauthorizedHandler, isOfflineError } from './api.js';
 import { todayStr } from './dates.js';
-import { apiUrl, setSessionToken } from './native.js';
+import { apiUrl, isNative, setSessionToken } from './native.js';
 import {
   clearOfflineState,
   createOfflineProject,
@@ -311,15 +311,59 @@ export async function refreshTemplates() {
 
 let es;
 
-export function connectSSE() {
+let sseGen = 0;
+let sseRetry;
+
+// `resync`: this replaces a stream that dropped, so events may have been missed meanwhile.
+export function connectSSE({ resync = false } = {}) {
   if (data.offline) return;
   if (es) es.close();
-  es = new EventSource(apiUrl('/events', { withToken: true }));
+  es = null;
+  clearTimeout(sseRetry);
+  const gen = ++sseGen;
+  if (!isNative) {
+    openEventStream(apiUrl('/events'), gen, resync);
+    return;
+  }
+  // Native: EventSource can't send the bearer header, so trade it for a one-use, 60-second
+  // link token for this one connection (never the session token itself in the URL).
+  api
+    .post('/auth/link-token', { path: '/events' })
+    .then(({ token }) => {
+      if (gen === sseGen) openEventStream(`${apiUrl('/events')}?link_token=${encodeURIComponent(token)}`, gen, resync);
+    })
+    .catch(() => retrySSE(gen));
+}
+
+function retrySSE(gen) {
+  if (gen !== sseGen) return; // a newer connection attempt owns the retry timer
+  clearTimeout(sseRetry);
+  sseRetry = setTimeout(() => {
+    if (gen !== sseGen || !data.user) return;
+    // Still offline (say, a failed request marked it): keep trying until it isn't, since the
+    // browser may never fire an "online" event to restart us.
+    if (data.offline) retrySSE(gen);
+    else connectSSE({ resync: true });
+  }, 3000);
+}
+
+function openEventStream(url, gen, resync) {
+  es = new EventSource(url);
+  let opens = 0;
   es.onopen = () => {
     data.offline = false;
+    // Reopened after a drop (ours or the browser's own reconnect): catch up on what was missed.
+    if (resync || opens++ > 0) refresh().catch(() => {});
   };
+  const source = es;
   es.onerror = () => {
+    const closed = source.readyState === EventSource.CLOSED;
+    // A closed stream never reconnects by itself: forget it, so coming back online (or the
+    // retry below) opens a new one.
+    if (closed && es === source) es = null;
     if (typeof navigator !== 'undefined' && navigator.onLine === false) markOffline();
+    // A link token works once: when the browser's own reconnect is refused, get a new one.
+    else if (isNative && closed) retrySSE(gen);
   };
   es.onmessage = (e) => {
     if (!e.data || e.data === 'ping') return;
@@ -337,6 +381,8 @@ export function connectSSE() {
 export function disconnectSSE() {
   if (es) es.close();
   es = null;
+  sseGen++;
+  clearTimeout(sseRetry);
 }
 
 function upsert(list, item) {
