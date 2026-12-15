@@ -366,6 +366,18 @@ pub async fn remove(
     AuthUser(user): AuthUser,
     Path(id): Path<i64>,
 ) -> ApiResult<Json<Value>> {
+    // Deleting locks a whole subtree; a concurrent task move can deadlock with it, and Postgres
+    // then aborts one side. Nothing was written, so try again a couple of times.
+    let mut attempt = 0;
+    loop {
+        match remove_once(&st, &user, id).await {
+            Err(e) if e.is_retryable() && attempt < 2 => attempt += 1,
+            result => return result,
+        }
+    }
+}
+
+async fn remove_once(st: &AppState, user: &crate::models::User, id: i64) -> ApiResult<Json<Value>> {
     let row: Option<(i64, i64)> = sqlx::query_as(&*crate::db::sql(
         "SELECT owner_id, is_inbox FROM projects WHERE id = ?",
     ))

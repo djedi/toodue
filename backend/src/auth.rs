@@ -398,12 +398,8 @@ pub async fn cleanup_sessions(st: &AppState) {
     }
 }
 
-async fn start_session(
-    st: &AppState,
-    user_id: i64,
-    native: bool,
-    secure: bool,
-) -> ApiResult<SessionResponse> {
+/// Stores a new session for the user and returns its token.
+async fn insert_session(conn: &mut sqlx::AnyConnection, user_id: i64) -> ApiResult<String> {
     let token = random_token();
     let expires = (Utc::now() + Duration::days(SESSION_DAYS))
         .format("%Y-%m-%dT%H:%M:%S%.3fZ")
@@ -414,8 +410,30 @@ async fn start_session(
     .bind(&token)
     .bind(user_id)
     .bind(&expires)
-    .execute(&st.db.pool)
+    .execute(conn)
     .await?;
+    Ok(token)
+}
+
+async fn start_session(
+    st: &AppState,
+    user_id: i64,
+    native: bool,
+    secure: bool,
+) -> ApiResult<SessionResponse> {
+    let mut conn = st.db.pool.acquire().await?;
+    let token = insert_session(&mut conn, user_id).await?;
+    drop(conn);
+    session_response(st, user_id, token, native, secure).await
+}
+
+async fn session_response(
+    st: &AppState,
+    user_id: i64,
+    token: String,
+    native: bool,
+    secure: bool,
+) -> ApiResult<SessionResponse> {
     let user = sqlx::query_as::<_, User>(&*crate::db::sql(
         "SELECT id, email, name FROM users WHERE id = ?",
     ))
@@ -505,9 +523,12 @@ pub async fn register(
     .bind(user_id)
     .execute(&mut *tx)
     .await?;
+    // The session commits with the account: a failure can't leave an account the person
+    // can't sign up for again ("already exists") yet never got signed into.
+    let token = insert_session(&mut tx, user_id).await?;
     tx.commit().await?;
 
-    start_session(&st, user_id, wants_native_session(&headers), is_https(&headers)).await
+    session_response(&st, user_id, token, wants_native_session(&headers), is_https(&headers)).await
 }
 
 #[derive(Deserialize)]

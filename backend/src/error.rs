@@ -59,8 +59,22 @@ impl IntoResponse for ApiError {
 
 impl From<sqlx::Error> for ApiError {
     fn from(e: sqlx::Error) -> Self {
+        // Postgres aborted the transaction to break a deadlock or a serialization conflict:
+        // nothing was written, and running it again normally succeeds.
+        let code = e.as_database_error().and_then(|d| d.code()).map(|c| c.into_owned());
+        if matches!(code.as_deref(), Some("40P01") | Some("40001")) {
+            tracing::warn!("database conflict, retryable: {e}");
+            return Self::busy();
+        }
         tracing::error!("database error: {e}");
         Self::internal("internal error")
+    }
+}
+
+impl ApiError {
+    /// True for errors where repeating the whole request is safe and likely to work.
+    pub fn is_retryable(&self) -> bool {
+        self.0 == StatusCode::SERVICE_UNAVAILABLE
     }
 }
 

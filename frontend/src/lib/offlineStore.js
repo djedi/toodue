@@ -88,6 +88,13 @@ function mergeTarget(queue, type, id, body) {
   return create;
 }
 
+/** The server id an offline-created item got when it synced, if it has. */
+export function offlineServerId(tempId, storage) {
+  if (typeof tempId !== 'number' || tempId >= 0) return undefined;
+  const map = new Map(safeJsonParse(storageOrDefault(storage).getItem(ID_MAP_KEY), []));
+  return map.get(tempId);
+}
+
 export function hasQueuedOperations(storage) {
   return loadQueue(storage).length > 0;
 }

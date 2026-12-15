@@ -12,6 +12,8 @@ use crate::events::project_recipients;
 use crate::routes::projects::project_json;
 use crate::AppState;
 
+/// Entries of any kind, checked before reading any of them.
+const MAX_IMPORT_ZIP_ENTRIES: usize = 5_000;
 const MAX_IMPORT_CSV_FILES: usize = 500;
 const MAX_IMPORT_UNCOMPRESSED_BYTES: u64 = 50 * 1024 * 1024;
 
@@ -190,11 +192,15 @@ pub async fn backup(
 
     // Extract everything up front: ZipFile is not Send, so it can't be held
     // across the database awaits below.
-    let mut csv_files: Vec<(String, String)> = Vec::new();
-    {
+    // Parsing and inflating the archive is CPU work: keep it off the async workers.
+    let csv_files: Vec<(String, String)> = tokio::task::spawn_blocking(move || {
+        let mut csv_files: Vec<(String, String)> = Vec::new();
         let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|_| {
             ApiError::bad_request("that doesn't look like a compatible task backup (.zip)")
         })?;
+        if archive.len() > MAX_IMPORT_ZIP_ENTRIES {
+            return Err(ApiError::bad_request("backup contains too many files"));
+        }
         let mut total_uncompressed = 0u64;
         for i in 0..archive.len() {
             let file = archive
@@ -222,7 +228,10 @@ pub async fn backup(
                 .map_err(|_| ApiError::bad_request("zip entry is not valid UTF-8 CSV"))?;
             csv_files.push((filename, content));
         }
-    }
+        Ok::<_, ApiError>(csv_files)
+    })
+    .await
+    .map_err(|_| ApiError::internal("could not read the backup"))??;
 
     let today = Utc::now().date_naive();
     let (mut projects_created, mut tasks, mut comments, mut sections, mut recurring) =

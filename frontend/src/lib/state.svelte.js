@@ -10,6 +10,7 @@ import {
   queueProjectCreate,
   queueProjectDelete,
   queueProjectReorder,
+  offlineServerId,
   queueProjectPatch,
   queueTaskCreate,
   queueTaskDelete,
@@ -114,7 +115,12 @@ function markOnline() {
   if (hasQueuedOperations()) {
     syncOfflineQueue().catch(() => {});
   } else {
-    refresh().catch(() => {});
+    // An edit that fails while this loads gets queued: send it once the refresh is done.
+    refresh()
+      .then(() => {
+        if (hasQueuedOperations()) return syncOfflineQueue();
+      })
+      .catch(() => {});
     if (!es) connectSSE();
   }
 }
@@ -249,8 +255,11 @@ export async function afterSignIn() {
 }
 
 export async function refresh() {
+  const gen = sessionGen;
   try {
     const [projects, tasks, templates] = await Promise.all([api.get('/projects'), api.get('/tasks'), api.get('/templates')]);
+    // Signed out (and maybe into another account) while this was loading: not ours to apply.
+    if (gen !== sessionGen) return;
     data.projects = projects;
     applyServerTasks(tasks);
     data.templates = templates;
@@ -562,7 +571,9 @@ export function isTaskDeleted(id) {
 export async function resolveId(id) {
   if (createdIds.has(id)) return createdIds.get(id);
   const pending = pendingCreates.get(id);
-  if (!pending) return id;
+  // A row created offline and already synced, still shown under its temporary id until the
+  // list refreshes: use the server id the sync recorded.
+  if (!pending) return offlineServerId(id) ?? id;
   const real = await pending;
   return real ? real.id : id;
 }
