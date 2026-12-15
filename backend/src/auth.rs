@@ -292,11 +292,12 @@ fn is_https(headers: &HeaderMap) -> bool {
     if let Some(url) = std::env::var("PUBLIC_URL").ok().filter(|s| !s.is_empty()) {
         return url.starts_with("https://");
     }
-    headers
-        .get("x-forwarded-proto")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split(',').next())
-        .is_some_and(|v| v.trim().eq_ignore_ascii_case("https"))
+    crate::ratelimit::trust_proxy_headers()
+        && headers
+            .get("x-forwarded-proto")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(',').next())
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("https"))
 }
 
 fn session_cookie(token: &str, max_age: i64, secure: bool) -> String {

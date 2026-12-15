@@ -714,3 +714,53 @@ async fn legacy_public_flow_stays_broad_and_outside_the_sowahabit_scope() {
     );
     assert!(access_from_token(&st, access).await.unwrap().is_none());
 }
+
+#[tokio::test]
+async fn clients_with_several_redirect_uris_must_repeat_theirs_at_exchange() {
+    let st = fixture().await;
+    sqlx::query(
+        "INSERT INTO oauth_clients (id, name, redirect_uris) VALUES \
+         ('tdc_multi', 'Multi', '[\"https://example.test/a\",\"https://example.test/b\"]')",
+    )
+    .execute(&st.db.pool)
+    .await
+    .unwrap();
+    let code = || async {
+        let authorized = start(
+            &st,
+            &[
+                ("client_id", "tdc_multi"),
+                ("redirect_uri", "https://example.test/b"),
+                ("scope", "read"),
+                ("resource", ""),
+            ],
+        )
+        .await;
+        let id = location(&authorized)
+            .strip_prefix("/connect?request=")
+            .unwrap()
+            .to_string();
+        let callback = decide(
+            State(st.clone()),
+            user(),
+            Path(id),
+            Json(Decision { approve: true, scopes: vec![] }),
+        )
+        .await
+        .unwrap()
+        .0;
+        query_value(str_field(&callback, "redirect_to"), "code")
+    };
+    let public = [("client_id", "tdc_multi"), ("client_secret", "")];
+
+    let first = code().await;
+    let mut omitted = public.to_vec();
+    omitted.push(("redirect_uri", ""));
+    failure(exchange(&st, &first, &omitted).await, "invalid_grant").await;
+
+    let second = code().await;
+    let mut repeated = public.to_vec();
+    repeated.push(("redirect_uri", "https://example.test/b"));
+    let tokens = body(exchange(&st, &second, &repeated).await).await;
+    assert_eq!(tokens["scope"], "read");
+}

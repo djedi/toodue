@@ -87,6 +87,11 @@ async fn main() {
         });
     }
 
+    if std::env::var("PUBLIC_URL").map_or(true, |v| v.is_empty()) {
+        tracing::warn!(
+            "PUBLIC_URL is not set: OAuth and calendar links are built from request headers; set it in production"
+        );
+    }
     // Compute the dummy hash for unknown-email logins before serving, so no login waits on it.
     auth::warm_up_dummy_hash().await.expect("could not prepare password hashing");
 

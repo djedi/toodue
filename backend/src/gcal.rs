@@ -186,7 +186,9 @@ pub async fn callback(
     let expires_at = iso_in(resp["expires_in"].as_i64().unwrap_or(3600) - 60);
 
     // Reconnecting: clean up the previous calendar, channel, and stale event mappings first.
-    let _ = teardown(&st, user_id).await;
+    // Remember the current setup (with a token from the account that owns it), but only tear it
+    // down once the new calendar is in place: a failed reconnect leaves everything as it was.
+    let old = current_setup(&st, user_id).await;
 
     let primary: Value = st
         .http
@@ -256,6 +258,11 @@ pub async fn callback(
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
+    if let Some(old) = old {
+        if old.calendar_id != calendar_id {
+            remove_setup(&st, old).await;
+        }
+    }
 
     let st2 = st.clone();
     tokio::spawn(async move {
@@ -279,35 +286,58 @@ pub(crate) async fn teardown_for_user(st: &AppState, user_id: i64) {
 }
 
 /// Best-effort removal of the user's channel and TooDue calendar at Google.
-async fn teardown(st: &AppState, user_id: i64) -> GRes<()> {
+/// A user's current calendar setup, with a token that can still act on it.
+struct OldSetup {
+    token: String,
+    calendar_id: String,
+    channel: Option<(String, String)>,
+}
+
+async fn current_setup(st: &AppState, user_id: i64) -> Option<OldSetup> {
     let row: Option<(String, Option<String>, Option<String>)> = sqlx::query_as(&*crate::db::sql(
         "SELECT calendar_id, channel_id, resource_id FROM google_accounts WHERE user_id = ?",
     ))
     .bind(user_id)
     .fetch_optional(&st.db.pool)
     .await
-    .map_err(estr)?;
-    let Some((calendar_id, channel_id, resource_id)) = row else {
-        return Ok(());
-    };
-    let Ok((token, _, _)) = access_token(st, user_id).await else {
-        return Ok(());
-    };
-    if let (Some(cid), Some(rid)) = (channel_id, resource_id) {
-        let _ = st
-            .http
-            .post(format!("{CAL_API}/channels/stop"))
-            .bearer_auth(&token)
-            .json(&json!({ "id": cid, "resourceId": rid }))
-            .send()
-            .await;
+    .ok()
+    .flatten();
+    let (calendar_id, channel_id, resource_id) = row?;
+    let (token, _, _) = access_token(st, user_id).await.ok()?;
+    Some(OldSetup { token, calendar_id, channel: channel_id.zip(resource_id) })
+}
+
+/// Best effort: tell Google to stop sending notifications for a watch channel.
+async fn stop_channel(st: &AppState, token: &str, channel_id: &str, resource_id: &str) {
+    if let Err(e) = st
+        .http
+        .post(format!("{CAL_API}/channels/stop"))
+        .bearer_auth(token)
+        .json(&json!({ "id": channel_id, "resourceId": resource_id }))
+        .send()
+        .await
+    {
+        tracing::warn!("gcal channel stop failed: {e}");
+    }
+}
+
+/// Best effort: stop the setup's watch channel and delete its TooDue calendar.
+async fn remove_setup(st: &AppState, old: OldSetup) {
+    if let Some((cid, rid)) = &old.channel {
+        stop_channel(st, &old.token, cid, rid).await;
     }
     let _ = st
         .http
-        .delete(format!("{CAL_API}/calendars/{}", urlencode(&calendar_id)))
-        .bearer_auth(&token)
+        .delete(format!("{CAL_API}/calendars/{}", urlencode(&old.calendar_id)))
+        .bearer_auth(&old.token)
         .send()
         .await;
+}
+
+async fn teardown(st: &AppState, user_id: i64) -> GRes<()> {
+    if let Some(old) = current_setup(st, user_id).await {
+        remove_setup(st, old).await;
+    }
     Ok(())
 }
 
@@ -659,6 +689,13 @@ async fn start_watch(st: &AppState, user_id: i64) -> GRes<()> {
         return Ok(());
     }
     let (token, cal, _) = access_token(st, user_id).await?;
+    let previous: Option<(Option<String>, Option<String>)> = sqlx::query_as(&*crate::db::sql(
+        "SELECT channel_id, resource_id FROM google_accounts WHERE user_id = ?",
+    ))
+    .bind(user_id)
+    .fetch_optional(&st.db.pool)
+    .await
+    .map_err(estr)?;
     let channel_id = random_token();
     let resp: Value = st
         .http
@@ -697,6 +734,10 @@ async fn start_watch(st: &AppState, user_id: i64) -> GRes<()> {
     .execute(&st.db.pool)
     .await
     .map_err(estr)?;
+    // The new channel is live: stop the one it replaces so Google stops calling for it.
+    if let Some((Some(old_channel), Some(old_resource))) = previous {
+        stop_channel(st, &token, &old_channel, &old_resource).await;
+    }
     Ok(())
 }
 

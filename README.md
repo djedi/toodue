@@ -72,7 +72,7 @@ disable response buffering for `/api/events` if your proxy buffers by default).
 | `STATIC_DIR` | `./static`    | Built frontend to serve        |
 | `RUST_LOG`   | `toodue=info` | Log filter                     |
 | `PUBLIC_URL` | (from request)| Public origin, used for OAuth/MCP metadata and Google sync |
-| `TRUST_PROXY_HEADERS` | (unset) | Set to `1` behind a reverse proxy that sets `X-Forwarded-For` (e.g. Caddy), so sign-in rate limits use the real client address. Leave unset when the port is exposed directly |
+| `TRUST_PROXY_HEADERS` | (unset) | Set to `1` behind a reverse proxy that sets `X-Forwarded-*` (e.g. Caddy), so sign-in rate limits see the real client address and, without `PUBLIC_URL`, links use the forwarded host and scheme. Leave unset when the port is exposed directly |
 | `REPORTS_WEBHOOK_URL` | (unset) | Optional Slack-compatible webhook that receives new content reports |
 
 ## Moderation

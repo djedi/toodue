@@ -48,7 +48,13 @@ pub fn base_url(headers: &HeaderMap) -> String {
     if let Some(url) = std::env::var("PUBLIC_URL").ok().filter(|s| !s.is_empty()) {
         return url.trim_end_matches('/').to_string();
     }
+    // X-Forwarded-* only count behind a proxy we were told to trust; otherwise anyone could
+    // point OAuth discovery at their own host.
+    let trusted = crate::ratelimit::trust_proxy_headers();
     let get = |name: &str| {
+        if name.starts_with("x-forwarded-") && !trusted {
+            return None;
+        }
         headers
             .get(name)
             .and_then(|v| v.to_str().ok())
@@ -1003,6 +1009,18 @@ pub async fn token(
             .fetch_optional(&mut *tx)
             .await?;
             let (redirect_uri, challenge, scope, expires_at) = row.ok_or_else(invalid)?;
+            // RFC 6749 §4.1.3: redirect_uri must be repeated when the authorization request
+            // named one. Authorize only lets a client omit it when it registered exactly one,
+            // so a client with several must always send it here.
+            let registered: Option<(String,)> = sqlx::query_as(&*crate::db::sql(
+                "SELECT redirect_uris FROM oauth_clients WHERE id = ?",
+            ))
+            .bind(&grant_client)
+            .fetch_optional(&mut *tx)
+            .await?;
+            let several = registered
+                .and_then(|(uris,)| serde_json::from_str::<Vec<String>>(&uris).ok())
+                .is_some_and(|uris| uris.len() > 1);
             let error = if expires_at <= now_iso() {
                 Some(invalid())
             } else if grant_client != client_id {
@@ -1012,6 +1030,8 @@ pub async fn token(
                 ))
             } else if get("redirect_uri").is_some_and(|r| r != redirect_uri) {
                 Some(OAuthError::bad("invalid_grant", "redirect_uri mismatch"))
+            } else if get("redirect_uri").is_none() && several {
+                Some(OAuthError::bad("invalid_grant", "redirect_uri is required"))
             } else if pkce_challenge(verifier) != challenge {
                 Some(OAuthError::bad("invalid_grant", "PKCE verification failed"))
             } else {
