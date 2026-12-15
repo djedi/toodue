@@ -53,7 +53,9 @@ export async function request(method, path, body) {
     try {
       msg = (await res.json()).error || msg;
     } catch {}
-    throw new Error(msg);
+    const err = new Error(msg);
+    err.status = res.status;
+    throw err;
   }
   const ct = res.headers.get('content-type') || '';
   if (!ct.includes('application/json')) return res.text();

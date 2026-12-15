@@ -100,8 +100,17 @@ mod tests {
         let ev = OutEvent { recipients: Arc::new(vec![1]), payload: Arc::new("{}".into()) };
         assert_eq!(deliver(Ok(ev.clone()), 1), vec!["{}".to_string()]);
         assert!(deliver(Ok(ev), 2).is_empty());
-        let lag = deliver(Err(BroadcastStreamRecvError::Lagged(5)), 1);
-        assert!(lag.iter().any(|p| p.contains("projects.refresh")));
-        assert!(lag.iter().any(|p| p.contains("tasks.refresh")));
+        let lag: Vec<serde_json::Value> = deliver(Err(BroadcastStreamRecvError::Lagged(5)), 1)
+            .iter()
+            .map(|p| serde_json::from_str(p).unwrap())
+            .collect();
+        // Exactly the event types shipped clients already handle.
+        assert_eq!(
+            lag,
+            vec![
+                serde_json::json!({ "type": "projects.refresh", "data": {} }),
+                serde_json::json!({ "type": "tasks.refresh", "data": {} }),
+            ]
+        );
     }
 }

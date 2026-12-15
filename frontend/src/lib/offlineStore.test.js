@@ -478,3 +478,22 @@ test('reordering an unsynced project among its siblings still lets deleting it d
   queueProjectDelete(-60, storage);
   assert.deepEqual(queued(storage), [{ type: 'project.reorder', items: [{ id: 5, parent_id: null, sort_order: 0 }] }]);
 });
+
+test('a reorder the server rejects as stale is skipped so later work still syncs', async () => {
+  const storage = createMemoryStorage();
+  queueProjectReorder([{ id: 1, parent_id: null, sort_order: 0 }], storage);
+  queueTaskPatch(8, { name: 'after' }, storage);
+  const sent = [];
+  await replayQueuedOperations(
+    {
+      request: async (m, path, body) => {
+        sent.push(`${m} ${path}`);
+        if (path === '/projects/reorder') throw Object.assign(new Error('forbidden'), { status: 403 });
+        return {};
+      }
+    },
+    storage
+  );
+  assert.deepEqual(sent, ['POST /projects/reorder', 'PATCH /tasks/8']);
+  assert.deepEqual(queued(storage), []);
+});

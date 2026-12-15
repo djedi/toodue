@@ -55,7 +55,7 @@ def check_covers_schema() -> None:
     table can't be silently left behind."""
     schema = Path(__file__).resolve().parent.parent / "backend" / "src" / "schema.sql"
     if not schema.exists():
-        return
+        raise SystemExit(f"can't find the app schema at {schema}; run this from a TooDue checkout")
     # Let SQLite itself read the schema, so every way of declaring a table is counted.
     probe = sqlite3.connect(":memory:")
     probe.executescript(schema.read_text())
@@ -108,19 +108,15 @@ def main() -> int:
     conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
     conn.row_factory = sqlite3.Row
 
-    print("BEGIN;")
-    # The schema's foreign keys are not DEFERRABLE, and projects/tasks are
-    # self-referencing, so row order alone can violate parent_id constraints.
-    # Disabling FK triggers for the session is safe here: the source data
-    # already satisfied the same constraints in SQLite. Requires a superuser
-    # connection (the bootstrap user of the official postgres image is one).
-    print("SET session_replication_role = replica;")
-    print(
-        "TRUNCATE TABLE oauth_tokens, oauth_codes, oauth_grants, oauth_requests, oauth_clients, "
-        "gcal_events, google_accounts, attachments, comments, tasks, api_keys, project_members, "
-        "project_templates, user_blocks, content_reports, oauth_sowahabit_tokens, oauth_sowahabit_families, "
-        "projects, sessions, users RESTART IDENTITY CASCADE;"
-    )
+    # The database may come from a newer build than this checkout: never silently leave its
+    # tables behind.
+    source_tables = {
+        r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT GLOB 'sqlite_*'")
+    }
+    unknown = source_tables - {t for t, _ in TABLES} - SKIPPED_TABLES
+    if unknown:
+        print(f"the database has tables this script doesn't migrate: {', '.join(sorted(unknown))}", file=sys.stderr)
+        return 1
 
     # Postgres text can't hold NUL characters; find them before writing anything.
     bad = []
@@ -137,6 +133,20 @@ def main() -> int:
         for b in bad:
             print(f"  {b}", file=sys.stderr)
         return 1
+
+    print("BEGIN;")
+    # The schema's foreign keys are not DEFERRABLE, and projects/tasks are
+    # self-referencing, so row order alone can violate parent_id constraints.
+    # Disabling FK triggers for the session is safe here: the source data
+    # already satisfied the same constraints in SQLite. Requires a superuser
+    # connection (the bootstrap user of the official postgres image is one).
+    print("SET session_replication_role = replica;")
+    print(
+        "TRUNCATE TABLE oauth_tokens, oauth_codes, oauth_grants, oauth_requests, oauth_clients, "
+        "gcal_events, google_accounts, attachments, comments, tasks, api_keys, project_members, "
+        "project_templates, user_blocks, content_reports, oauth_sowahabit_tokens, oauth_sowahabit_families, "
+        "projects, sessions, users RESTART IDENTITY CASCADE;"
+    )
 
     for table, columns in TABLES:
         if not table_exists(conn, table):

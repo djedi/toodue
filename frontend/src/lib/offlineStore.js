@@ -439,7 +439,14 @@ async function replayOperation(op, client, idMap, ctx = {}) {
     case 'project.reorder':
       for (let i = 0; i < mapped.items.length; i += REORDER_BATCH) {
         if (i > 0) stillOurs();
-        await client.request('POST', '/projects/reorder', { items: mapped.items.slice(i, i + REORDER_BATCH) });
+        try {
+          await client.request('POST', '/projects/reorder', { items: mapped.items.slice(i, i + REORDER_BATCH) });
+        } catch (err) {
+          // Rejected as stale (a project was deleted or shared access removed meanwhile): the
+          // order is cosmetic, so skip it rather than block everything queued after it.
+          if ([400, 403, 404].includes(err?.status)) return;
+          throw err;
+        }
         if (i + REORDER_BATCH < mapped.items.length) {
           stillOurs();
           ctx.progress?.(mapped.items.slice(i + REORDER_BATCH));
