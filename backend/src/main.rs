@@ -87,6 +87,11 @@ async fn main() {
         });
     }
 
+    if std::env::var("PUBLIC_URL").map_or(true, |v| v.is_empty()) {
+        tracing::warn!(
+            "PUBLIC_URL is not set: OAuth discovery URLs come from each request's Host (X-Forwarded-* only with TRUST_PROXY_HEADERS=1) and Google Calendar sync is off; set it in production"
+        );
+    }
     // Compute the dummy hash for unknown-email logins before serving, so no login waits on it.
     auth::warm_up_dummy_hash().await.expect("could not prepare password hashing");
 

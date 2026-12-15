@@ -69,7 +69,7 @@ Client IDs from dynamic registration (`tdc_…`) that nobody has ever approved, 
 
 App endpoints backing the UI, which need a signed-in session (web cookie or the native app's session token; not an API key): `GET/POST /api/oauth/requests/:id` (consent), `GET /api/oauth/connections`, `DELETE /api/oauth/connections/:id`. `GET /api/mcp/info` is public.
 
-Tokens: access tokens (`tdue_at_…`) last 1 hour; refresh tokens (`tdue_rt_…`) last 90 days and rotate on use. Only SHA-256 hashes are stored. OAuth tokens are accepted only at `/mcp`. Set `PUBLIC_URL` in production so metadata URLs are correct behind a proxy (otherwise they're derived from `X-Forwarded-Proto`/`X-Forwarded-Host`/`Host`).
+Tokens: access tokens (`tdue_at_…`) last 1 hour; refresh tokens (`tdue_rt_…`) last 90 days and rotate on use. Only SHA-256 hashes are stored. OAuth tokens are accepted only at `/mcp`. Set `PUBLIC_URL` in production so metadata URLs are correct behind a proxy. Without it they're derived from the request's `Host`, and from `X-Forwarded-Proto`/`X-Forwarded-Host` only when `TRUST_PROXY_HEADERS=1`; Google Calendar sync also needs `PUBLIC_URL`. When `/oauth/authorize` names a `redirect_uri`, `/oauth/token` must send the same one.
 
 API keys also work at `/mcp` as `Authorization: Bearer tdue_…` and grant the public MCP scopes.
 

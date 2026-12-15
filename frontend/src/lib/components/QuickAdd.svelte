@@ -5,6 +5,7 @@
   import { dayLabel, fmtTime } from '../dates.js';
   import { normalizeRepeatRule, repeatOptions } from '../recurrence.js';
   import DatePicker from './DatePicker.svelte';
+  import { projectColor } from '../projectColors.js';
   import { ArrowUp, CalendarDays, ChevronDown, Hash, Inbox, Flag, Repeat2, X } from '@lucide/svelte';
 
   let name = $state('');
@@ -167,7 +168,7 @@
             class="suggestion" onpointerdown={keepInputFocus} onclick={() => choose(option)}>
             <span class="suggestion-icon" data-priority={option.priority}>
               {#if token?.kind === '#'}
-                <Hash size={18} style={`color: ${data.projects.find(p => p.id === option.project_id)?.color || 'currentColor'}`} />
+                <Hash size={18} style={`color: ${projectColor(data.projects.find(p => p.id === option.project_id)?.color)}`} />
               {:else if option.priority}<Flag size={18} fill={option.priority < 4 ? 'currentColor' : 'none'} />
               {:else if option.repeat_rule}<Repeat2 size={18} />
               {:else}<CalendarDays size={18} />{/if}
@@ -237,7 +238,7 @@
         <span class={chip} data-priority={effectivePriority}><Flag size={14} fill="currentColor" /> P{effectivePriority}</span>
       {/if}
       <label class="project-chip metadata-chip">
-        {#if selectedProject?.is_inbox}<Inbox size={16} />{:else}<Hash size={16} style={`color: ${selectedProject?.color || 'currentColor'}`} />{/if}
+        {#if selectedProject?.is_inbox}<Inbox size={16} />{:else}<Hash size={16} style={`color: ${projectColor(selectedProject?.color)}`} />{/if}
       <select
         aria-label="Project"
         id="quick-add-project"

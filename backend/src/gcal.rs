@@ -186,7 +186,9 @@ pub async fn callback(
     let expires_at = iso_in(resp["expires_in"].as_i64().unwrap_or(3600) - 60);
 
     // Reconnecting: clean up the previous calendar, channel, and stale event mappings first.
-    let _ = teardown(&st, user_id).await;
+    // Remember the current setup (with a token from the account that owns it), but only tear it
+    // down once the new calendar is in place: a failed reconnect leaves everything as it was.
+    let old = current_setup(&st, user_id).await;
 
     let primary: Value = st
         .http
@@ -256,6 +258,12 @@ pub async fn callback(
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
+    // Clean up the old calendar in the background, independent of this request and of the new
+    // calendar's first sync below.
+    if let Some(old) = old.filter(|old| old.calendar_id != calendar_id) {
+        let st = st.clone();
+        tokio::spawn(async move { remove_setup(&st, old).await });
+    }
 
     let st2 = st.clone();
     tokio::spawn(async move {
@@ -279,35 +287,62 @@ pub(crate) async fn teardown_for_user(st: &AppState, user_id: i64) {
 }
 
 /// Best-effort removal of the user's channel and TooDue calendar at Google.
-async fn teardown(st: &AppState, user_id: i64) -> GRes<()> {
+/// A user's current calendar setup, with a token that can still act on it.
+struct OldSetup {
+    token: String,
+    calendar_id: String,
+    channel: Option<(String, String)>,
+}
+
+async fn current_setup(st: &AppState, user_id: i64) -> Option<OldSetup> {
     let row: Option<(String, Option<String>, Option<String>)> = sqlx::query_as(&*crate::db::sql(
         "SELECT calendar_id, channel_id, resource_id FROM google_accounts WHERE user_id = ?",
     ))
     .bind(user_id)
     .fetch_optional(&st.db.pool)
     .await
-    .map_err(estr)?;
-    let Some((calendar_id, channel_id, resource_id)) = row else {
-        return Ok(());
-    };
-    let Ok((token, _, _)) = access_token(st, user_id).await else {
-        return Ok(());
-    };
-    if let (Some(cid), Some(rid)) = (channel_id, resource_id) {
-        let _ = st
-            .http
-            .post(format!("{CAL_API}/channels/stop"))
-            .bearer_auth(&token)
-            .json(&json!({ "id": cid, "resourceId": rid }))
-            .send()
-            .await;
+    .ok()
+    .flatten();
+    let (calendar_id, channel_id, resource_id) = row?;
+    let (token, _, _) = access_token(st, user_id).await.ok()?;
+    Some(OldSetup { token, calendar_id, channel: channel_id.zip(resource_id) })
+}
+
+/// Best effort: tell Google to stop sending notifications for a watch channel.
+async fn stop_channel(st: &AppState, token: &str, channel_id: &str, resource_id: &str) {
+    match st
+        .http
+        .post(format!("{CAL_API}/channels/stop"))
+        .bearer_auth(token)
+        .json(&json!({ "id": channel_id, "resourceId": resource_id }))
+        .send()
+        .await
+    {
+        Ok(res) if res.status().is_success() => {}
+        // 404: already gone (expired), which is what we wanted.
+        Ok(res) if res.status() == reqwest::StatusCode::NOT_FOUND => {}
+        Ok(res) => tracing::warn!("gcal channel {channel_id} stop rejected: {}", res.status()),
+        Err(e) => tracing::warn!("gcal channel {channel_id} stop failed: {e}"),
+    }
+}
+
+/// Best effort: stop the setup's watch channel and delete its TooDue calendar.
+async fn remove_setup(st: &AppState, old: OldSetup) {
+    if let Some((cid, rid)) = &old.channel {
+        stop_channel(st, &old.token, cid, rid).await;
     }
     let _ = st
         .http
-        .delete(format!("{CAL_API}/calendars/{}", urlencode(&calendar_id)))
-        .bearer_auth(&token)
+        .delete(format!("{CAL_API}/calendars/{}", urlencode(&old.calendar_id)))
+        .bearer_auth(&old.token)
         .send()
         .await;
+}
+
+async fn teardown(st: &AppState, user_id: i64) -> GRes<()> {
+    if let Some(old) = current_setup(st, user_id).await {
+        remove_setup(st, old).await;
+    }
     Ok(())
 }
 
@@ -659,6 +694,17 @@ async fn start_watch(st: &AppState, user_id: i64) -> GRes<()> {
         return Ok(());
     }
     let (token, cal, _) = access_token(st, user_id).await?;
+    let previous: Option<(Option<String>, Option<String>)> = sqlx::query_as(&*crate::db::sql(
+        "SELECT channel_id, resource_id FROM google_accounts WHERE user_id = ? AND calendar_id = ?",
+    ))
+    .bind(user_id)
+    .bind(&cal)
+    .fetch_optional(&st.db.pool)
+    .await
+    .map_err(estr)?;
+    let Some((old_channel, old_resource)) = previous else {
+        return Ok(()); // the calendar changed (reconnected) before we started
+    };
     let channel_id = random_token();
     let resp: Value = st
         .http
@@ -687,16 +733,39 @@ async fn start_watch(st: &AppState, user_id: i64) -> GRes<()> {
         .or_else(|| resp["expiration"].as_i64())
         .and_then(chrono::DateTime::from_timestamp_millis)
         .map(|d| d.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string());
-    sqlx::query(&*crate::db::sql(
-        "UPDATE google_accounts SET channel_id = ?, resource_id = ?, channel_expires_at = ? WHERE user_id = ?",
+    // Only if nothing changed meanwhile (a reconnect to another calendar, or another renewal):
+    // otherwise this new channel would be recorded against the wrong setup.
+    let updated = sqlx::query(&*crate::db::sql(
+        "UPDATE google_accounts SET channel_id = ?, resource_id = ?, channel_expires_at = ? \
+         WHERE user_id = ? AND calendar_id = ? \
+         AND (channel_id = ? OR (channel_id IS NULL AND ? IS NULL))",
     ))
     .bind(&channel_id)
     .bind(resource_id)
     .bind(&expires)
     .bind(user_id)
+    .bind(&cal)
+    .bind(&old_channel)
+    .bind(&old_channel)
     .execute(&st.db.pool)
-    .await
-    .map_err(estr)?;
+    .await;
+    let updated = match updated {
+        Ok(updated) => updated,
+        Err(e) => {
+            // Couldn't record it, so nothing would ever stop it: stop it now.
+            stop_channel(st, &token, &channel_id, resource_id).await;
+            return Err(estr(e));
+        }
+    };
+    if updated.rows_affected() == 0 {
+        // Lost the race: this channel isn't recorded anywhere, so stop it right away.
+        stop_channel(st, &token, &channel_id, resource_id).await;
+        return Ok(());
+    }
+    // The new channel is live: stop the one it replaces so Google stops calling for it.
+    if let (Some(old_channel), Some(old_resource)) = (old_channel, old_resource) {
+        stop_channel(st, &token, &old_channel, &old_resource).await;
+    }
     Ok(())
 }
 

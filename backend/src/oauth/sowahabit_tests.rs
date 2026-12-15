@@ -675,7 +675,8 @@ async fn legacy_public_flow_stays_broad_and_outside_the_sowahabit_scope() {
             &public_code,
             &[
                 ("client_id", "tdc_test"),
-                ("redirect_uri", ""),
+                // Named at authorization, so repeated here (RFC 6749 §4.1.3).
+                ("redirect_uri", "https://example.test/callback"),
                 ("client_secret", ""),
             ],
         )
@@ -713,4 +714,123 @@ async fn legacy_public_flow_stays_broad_and_outside_the_sowahabit_scope() {
         StatusCode::OK
     );
     assert!(access_from_token(&st, access).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn a_redirect_uri_named_at_authorization_must_be_repeated_at_exchange() {
+    let st = fixture().await;
+    sqlx::query(
+        "INSERT INTO oauth_clients (id, name, redirect_uris) VALUES \
+         ('tdc_multi', 'Multi', '[\"https://example.test/a\",\"https://example.test/b\"]')",
+    )
+    .execute(&st.db.pool)
+    .await
+    .unwrap();
+    let code = || async {
+        let authorized = start(
+            &st,
+            &[
+                ("client_id", "tdc_multi"),
+                ("redirect_uri", "https://example.test/b"),
+                ("scope", "read"),
+                ("resource", ""),
+            ],
+        )
+        .await;
+        let id = location(&authorized)
+            .strip_prefix("/connect?request=")
+            .unwrap()
+            .to_string();
+        let callback = decide(
+            State(st.clone()),
+            user(),
+            Path(id),
+            Json(Decision { approve: true, scopes: vec![] }),
+        )
+        .await
+        .unwrap()
+        .0;
+        query_value(str_field(&callback, "redirect_to"), "code")
+    };
+    let public = [("client_id", "tdc_multi"), ("client_secret", "")];
+
+    let first = code().await;
+    let mut omitted = public.to_vec();
+    omitted.push(("redirect_uri", ""));
+    failure(exchange(&st, &first, &omitted).await, "invalid_grant").await;
+
+    let second = code().await;
+    let mut repeated = public.to_vec();
+    repeated.push(("redirect_uri", "https://example.test/b"));
+    let tokens = body(exchange(&st, &second, &repeated).await).await;
+    assert_eq!(tokens["scope"], "read");
+}
+
+#[tokio::test]
+async fn a_redirect_uri_omitted_at_authorization_may_be_omitted_at_exchange() {
+    let st = fixture().await;
+    // tdc_test registered exactly one redirect URI, so authorize may leave it out.
+    let authorized = start(
+        &st,
+        &[("client_id", "tdc_test"), ("redirect_uri", ""), ("scope", "read"), ("resource", "")],
+    )
+    .await;
+    let id = location(&authorized)
+        .strip_prefix("/connect?request=")
+        .unwrap()
+        .to_string();
+    let callback = decide(
+        State(st.clone()),
+        user(),
+        Path(id),
+        Json(Decision { approve: true, scopes: vec![] }),
+    )
+    .await
+    .unwrap()
+    .0;
+    let code = query_value(str_field(&callback, "redirect_to"), "code");
+    let tokens = body(
+        exchange(
+            &st,
+            &code,
+            &[("client_id", "tdc_test"), ("redirect_uri", ""), ("client_secret", "")],
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(tokens["scope"], "read");
+}
+
+#[tokio::test]
+async fn a_single_uri_client_that_named_its_redirect_must_repeat_it() {
+    let st = fixture().await;
+    let authorized = start(
+        &st,
+        &[
+            ("client_id", "tdc_test"),
+            ("redirect_uri", "https://example.test/callback"),
+            ("scope", "read"),
+            ("resource", ""),
+        ],
+    )
+    .await;
+    let id = location(&authorized)
+        .strip_prefix("/connect?request=")
+        .unwrap()
+        .to_string();
+    let callback = decide(
+        State(st.clone()),
+        user(),
+        Path(id),
+        Json(Decision { approve: true, scopes: vec![] }),
+    )
+    .await
+    .unwrap()
+    .0;
+    let code = query_value(str_field(&callback, "redirect_to"), "code");
+    failure(
+        exchange(&st, &code, &[("client_id", "tdc_test"), ("redirect_uri", ""), ("client_secret", "")]).await,
+        "invalid_grant",
+    )
+    .await;
 }

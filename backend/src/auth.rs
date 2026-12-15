@@ -289,14 +289,25 @@ pub struct SessionBody {
 type SessionResponse = (AppendHeaders<[(HeaderName, String); 1]>, Json<SessionBody>);
 
 fn is_https(headers: &HeaderMap) -> bool {
-    if let Some(url) = std::env::var("PUBLIC_URL").ok().filter(|s| !s.is_empty()) {
+    is_https_from(
+        headers,
+        std::env::var("PUBLIC_URL").ok().as_deref(),
+        crate::ratelimit::trust_proxy_headers(),
+    )
+}
+
+/// Whether session cookies get `Secure`: from `PUBLIC_URL`, else a trusted proxy's
+/// X-Forwarded-Proto.
+fn is_https_from(headers: &HeaderMap, public_url: Option<&str>, trusted: bool) -> bool {
+    if let Some(url) = public_url.filter(|s| !s.is_empty()) {
         return url.starts_with("https://");
     }
-    headers
-        .get("x-forwarded-proto")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split(',').next())
-        .is_some_and(|v| v.trim().eq_ignore_ascii_case("https"))
+    trusted
+        && headers
+            .get("x-forwarded-proto")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(',').next())
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("https"))
 }
 
 fn session_cookie(token: &str, max_age: i64, secure: bool) -> String {
@@ -855,6 +866,17 @@ mod tests {
         // Their project that was nested in the deleted user's project survives, at the top.
         assert_eq!(count("SELECT COUNT(*) FROM projects WHERE id = 30 AND parent_id IS NULL").await, 1);
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn secure_cookies_follow_public_url_or_a_trusted_proxy() {
+        use super::is_https_from;
+        let mut h = axum::http::HeaderMap::new();
+        h.insert("x-forwarded-proto", "https".parse().unwrap());
+        assert!(!is_https_from(&h, None, false));
+        assert!(is_https_from(&h, None, true));
+        assert!(!is_https_from(&h, Some("http://localhost:8080"), true));
+        assert!(is_https_from(&axum::http::HeaderMap::new(), Some("https://app.example"), false));
     }
 
     #[test]

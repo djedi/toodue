@@ -148,7 +148,9 @@ CREATE TABLE IF NOT EXISTS oauth_requests (
   state          TEXT,
   code_challenge TEXT NOT NULL,
   resource       TEXT,
-  expires_at     TEXT NOT NULL
+  expires_at     TEXT NOT NULL,
+  -- 1 when the authorization request named redirect_uri: token exchange must repeat it.
+  redirect_explicit INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS oauth_grants (
@@ -167,7 +169,9 @@ CREATE TABLE IF NOT EXISTS oauth_codes (
   redirect_uri   TEXT NOT NULL,
   code_challenge TEXT NOT NULL,
   scope          TEXT NOT NULL,
-  expires_at     TEXT NOT NULL
+  expires_at     TEXT NOT NULL,
+  -- 1 when the authorization request named redirect_uri: token exchange must repeat it.
+  redirect_explicit INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS oauth_tokens (
