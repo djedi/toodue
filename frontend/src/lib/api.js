@@ -44,7 +44,9 @@ export async function request(method, path, body) {
   if (res.status === 401) {
     // A stale request finishing after a fresh sign-in mustn't log the user out.
     if (token !== sessionToken()) throw new Error('Not signed in');
-    setSessionToken(null)?.catch?.((err) => console.error(err));
+    // Only a rejected token is forgotten: a request sent without one (say the Keychain
+    // couldn't be read) mustn't delete a stored sign-in.
+    if (token) setSessionToken(null)?.catch?.((err) => console.error(err));
     onUnauthorized();
     throw new Error('Not signed in');
   }

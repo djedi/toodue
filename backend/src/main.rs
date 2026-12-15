@@ -351,7 +351,11 @@ mod tests {
             let header = |name: &str| {
                 res.headers().get(name).map(|v| v.to_str().unwrap().to_ascii_lowercase()).unwrap_or_default()
             };
-            assert_eq!(header("access-control-allow-origin") == origin, allowed, "{origin}");
+            if allowed {
+                assert_eq!(header("access-control-allow-origin"), origin);
+            } else {
+                assert!(res.headers().get("access-control-allow-origin").is_none(), "{origin}");
+            }
             if allowed {
                 assert!(res.status().is_success(), "{origin}: {}", res.status());
                 let list = |name: &str| header(name).split(',').map(|v| v.trim().to_string()).collect::<Vec<_>>();

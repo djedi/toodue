@@ -57,18 +57,23 @@
     document.addEventListener('visibilitychange', onVisible);
     // The macOS app's window stays visible beside the browser, so it re-checks on
     // focus, a few times in case the browser is still finishing the connection.
+    // One polling run at a time; a new focus or closing Settings cancels the old one.
+    let run = 0;
     let retry;
     const onFocus = () => {
       clearTimeout(retry);
+      const mine = ++run;
       let tries = 0;
       const check = () =>
         loadGoogleStatus().then(() => {
-          if (google?.configured && !google.connected && ++tries < 3) retry = setTimeout(check, 2000);
+          if (mine !== run) return;
+          if (google?.configured && !google.connected && ++tries < 8) retry = setTimeout(check, 2000);
         });
       check();
     };
     if (isTauri) window.addEventListener('focus', onFocus);
     return () => {
+      run++;
       clearTimeout(retry);
       document.removeEventListener('visibilitychange', onVisible);
       if (isTauri) window.removeEventListener('focus', onFocus);

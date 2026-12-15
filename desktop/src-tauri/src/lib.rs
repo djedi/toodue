@@ -4,6 +4,8 @@
 //! quick-add shortcut, session-token storage in the Keychain, and opening
 //! links in the default browser.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::TrayIconBuilder;
 use tauri::{AppHandle, Emitter, Manager, RunEvent, WindowEvent};
@@ -56,6 +58,15 @@ fn open_external(app: AppHandle, url: String) -> Result<(), String> {
     app.opener().open_url(url, None::<&str>).map_err(|e| e.to_string())
 }
 
+/// Set by the shortcut or menu until the frontend takes it, so a request made while
+/// the app is still starting up isn't lost.
+static QUICK_ADD_PENDING: AtomicBool = AtomicBool::new(false);
+
+#[tauri::command]
+fn take_quick_add() -> bool {
+    QUICK_ADD_PENDING.swap(false, Ordering::SeqCst)
+}
+
 fn show_main(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.unminimize();
@@ -66,6 +77,7 @@ fn show_main(app: &AppHandle) {
 
 /// Brings the window forward and asks the frontend to open Quick Add.
 fn quick_add(app: &AppHandle) {
+    QUICK_ADD_PENDING.store(true, Ordering::SeqCst);
     show_main(app);
     let _ = app.emit_to("main", "toodue://quick-add", ());
 }
@@ -83,7 +95,7 @@ pub fn run() {
                 })
                 .build(),
         )
-        .invoke_handler(tauri::generate_handler![token_get, token_set, open_external])
+        .invoke_handler(tauri::generate_handler![token_get, token_set, open_external, take_quick_add])
         .setup(|app| {
             // Another app may already own the shortcut; the app still works without it.
             if let Err(e) = app.global_shortcut().register(QUICK_ADD_SHORTCUT) {

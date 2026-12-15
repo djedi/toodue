@@ -15,7 +15,8 @@ What it adds on top of the web app:
 
 ## Develop
 
-Needs Rust 1.92+ and Node 22+. From `desktop/`:
+Needs Rust 1.92+ and Node 22+. The app runs on macOS 12.3+ (its WebKit is the oldest
+with the CSS cascade layers the stylesheet uses). From `desktop/`:
 
 ```sh
 npm ci --prefix ../frontend

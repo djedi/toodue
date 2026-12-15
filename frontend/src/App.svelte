@@ -24,6 +24,7 @@
   import { resolveShortcut, isTypingTarget, goState, moveTaskFocus } from './lib/shortcuts.js';
   import { isTauri } from './lib/native.js';
   import { listen } from '@tauri-apps/api/event';
+  import { invoke } from '@tauri-apps/api/core';
 
   boot();
 
@@ -118,11 +119,19 @@
   // The macOS app's global shortcut and menu bar item ask for Quick Add.
   $effect(() => {
     if (!isTauri) return;
-    const unlisten = listen('toodue://quick-add', () => {
-      // Pressed while still starting up: open it once the app is ready.
-      if (!data.user || !data.ready) pendingQuickAdd = true;
-      else requestQuickAdd();
-    });
+    // The request is latched natively; take it on each event and once after
+    // subscribing, in case it came before the app mounted.
+    const take = () =>
+      invoke('take_quick_add')
+        .then((pending) => {
+          if (!pending) return;
+          // Pressed while still starting up: open it once the app is ready.
+          if (!data.user || !data.ready) pendingQuickAdd = true;
+          else requestQuickAdd();
+        })
+        .catch(() => {});
+    const unlisten = listen('toodue://quick-add', take);
+    unlisten.then(take);
     return () => unlisten.then((stop) => stop());
   });
 
