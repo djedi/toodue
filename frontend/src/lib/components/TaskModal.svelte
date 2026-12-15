@@ -84,8 +84,10 @@
       // A just-added task may still have a temporary id while its POST is pending.
       const gen = ++loadGen;
       const realId = await resolveId(id);
-      if (realId !== id) return; // ui.openTaskId is remapped on success and reloads via the effect
-      const fresh = await api.get(`/tasks/${id}`);
+      // A create still in flight remaps ui.openTaskId on success and reloads via the effect; a
+      // row synced from offline keeps its temporary id until refresh, so load by the server id.
+      if (realId !== id && ui.openTaskId !== id) return;
+      const fresh = await api.get(`/tasks/${realId}`);
       if (gen !== loadGen) return;
       const prev = detail?.task;
       // While an edit is still being saved, keep our optimistic task; save() reloads once it settles.

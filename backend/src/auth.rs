@@ -398,12 +398,8 @@ pub async fn cleanup_sessions(st: &AppState) {
     }
 }
 
-async fn start_session(
-    st: &AppState,
-    user_id: i64,
-    native: bool,
-    secure: bool,
-) -> ApiResult<SessionResponse> {
+/// Stores a new session for the user and returns its token.
+async fn insert_session(conn: &mut sqlx::AnyConnection, user_id: i64) -> ApiResult<String> {
     let token = random_token();
     let expires = (Utc::now() + Duration::days(SESSION_DAYS))
         .format("%Y-%m-%dT%H:%M:%S%.3fZ")
@@ -414,23 +410,43 @@ async fn start_session(
     .bind(&token)
     .bind(user_id)
     .bind(&expires)
-    .execute(&st.db.pool)
+    .execute(conn)
     .await?;
+    Ok(token)
+}
+
+async fn start_session(
+    st: &AppState,
+    user_id: i64,
+    native: bool,
+    secure: bool,
+) -> ApiResult<SessionResponse> {
+    let mut conn = st.db.pool.acquire().await?;
+    let token = insert_session(&mut conn, user_id).await?;
+    drop(conn);
+    session_response(st, user_id, token, native, secure).await
+}
+
+fn session_body(user: User, token: String, native: bool, secure: bool) -> SessionResponse {
+    let cookie = session_cookie(&token, SESSION_DAYS * 24 * 3600, secure);
+    let session_token = native.then(|| token.clone());
+    (AppendHeaders([(header::SET_COOKIE, cookie)]), Json(SessionBody { user, session_token }))
+}
+
+async fn session_response(
+    st: &AppState,
+    user_id: i64,
+    token: String,
+    native: bool,
+    secure: bool,
+) -> ApiResult<SessionResponse> {
     let user = sqlx::query_as::<_, User>(&*crate::db::sql(
         "SELECT id, email, name FROM users WHERE id = ?",
     ))
     .bind(user_id)
     .fetch_one(&st.db.pool)
     .await?;
-    let cookie = session_cookie(&token, SESSION_DAYS * 24 * 3600, secure);
-    let session_token = native.then(|| token.clone());
-    Ok((
-        AppendHeaders([(header::SET_COOKIE, cookie)]),
-        Json(SessionBody {
-            user,
-            session_token,
-        }),
-    ))
+    Ok(session_body(user, token, native, secure))
 }
 
 #[derive(Deserialize)]
@@ -505,9 +521,18 @@ pub async fn register(
     .bind(user_id)
     .execute(&mut *tx)
     .await?;
+    // The session commits with the account, and nothing after the commit can fail: an error
+    // must never leave an account the person can't sign up for again yet isn't signed into.
+    let token = insert_session(&mut tx, user_id).await?;
+    let user = sqlx::query_as::<_, User>(&*crate::db::sql(
+        "SELECT id, email, name FROM users WHERE id = ?",
+    ))
+    .bind(user_id)
+    .fetch_one(&mut *tx)
+    .await?;
     tx.commit().await?;
 
-    start_session(&st, user_id, wants_native_session(&headers), is_https(&headers)).await
+    Ok(session_body(user, token, wants_native_session(&headers), is_https(&headers)))
 }
 
 #[derive(Deserialize)]

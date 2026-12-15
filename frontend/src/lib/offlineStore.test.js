@@ -14,7 +14,8 @@ import {
   queueProjectPatch,
   queueProjectReorder,
   replayQueuedOperations,
-  clearOfflineState
+  clearOfflineState,
+  offlineServerId
 } from './offlineStore.js';
 
 // The queue as stored, without the per-operation sequence ids.
@@ -496,4 +497,23 @@ test('a reorder the server rejects as stale is skipped so later work still syncs
   );
   assert.deepEqual(sent, ['POST /projects/reorder', 'PATCH /tasks/8']);
   assert.deepEqual(queued(storage), []);
+});
+
+test('an offline-created item can be looked up by its temporary id after it syncs', async () => {
+  const storage = createMemoryStorage();
+  queueTaskCreate(createOfflineTask({ project_id: 1, name: 'Later' }, { userId: 7, tempId: -77 }), storage);
+  await replayQueuedOperations({ request: async () => ({ id: 770 }) }, storage);
+  assert.equal(offlineServerId(-77, storage), 770);
+  assert.equal(offlineServerId(-78, storage), undefined);
+  assert.equal(offlineServerId(5, storage), undefined);
+});
+
+test('a malformed stored id map is ignored rather than breaking edits or replay', async () => {
+  for (const bad of ['{}', '[1]', '[[1,"x"]]', 'null']) {
+    const storage = createMemoryStorage();
+    storage.setItem('toodue.offline.idMap.v1', bad);
+    assert.equal(offlineServerId(-1, storage), undefined);
+    queueTaskPatch(4, { name: 'x' }, storage);
+    await replayQueuedOperations({ request: async () => ({}) }, storage);
+  }
 });

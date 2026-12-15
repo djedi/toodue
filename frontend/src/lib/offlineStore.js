@@ -88,6 +88,23 @@ function mergeTarget(queue, type, id, body) {
   return create;
 }
 
+// The persisted temp-id -> server-id map, ignoring anything malformed.
+function loadIdMap(storage) {
+  const raw = safeJsonParse(storageOrDefault(storage).getItem(ID_MAP_KEY), []);
+  const pairs = Array.isArray(raw) ? raw : [];
+  return new Map(
+    pairs.filter(
+      (p) => Array.isArray(p) && p.length === 2 && Number.isInteger(p[0]) && Number.isInteger(p[1])
+    )
+  );
+}
+
+/** The server id an offline-created item got when it synced, if it has. */
+export function offlineServerId(tempId, storage) {
+  if (typeof tempId !== 'number' || tempId >= 0) return undefined;
+  return loadIdMap(storage).get(tempId);
+}
+
 export function hasQueuedOperations(storage) {
   return loadQueue(storage).length > 0;
 }
@@ -496,7 +513,7 @@ async function replayLocked(client, storage, epoch) {
 
 async function drain(client, storage, signedOut) {
   const s = storageOrDefault(storage);
-  const idMap = new Map(safeJsonParse(s.getItem(ID_MAP_KEY), []));
+  const idMap = loadIdMap(storage);
   let replayed = 0;
   for (;;) {
     // Re-read each time: edits can be queued while a request is in flight.
