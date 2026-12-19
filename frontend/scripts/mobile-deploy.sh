@@ -9,7 +9,14 @@ git merge-base --is-ancestor "$base" HEAD
 node scripts/content-release.mjs --check
 node scripts/content-release.mjs --live
 paths=$(git diff --name-only --no-renames "$base" HEAD -- .)
-if printf '%s\n' "$paths" | grep -Ev '^(frontend/(src/lib/content-defaults.json|public/mobile/content.json)|)$' >/dev/null; then
+requires_store=false
+while IFS= read -r path; do
+  case "$path" in
+    ''|frontend/src/lib/content-defaults.json|frontend/public/mobile/content.json) ;;
+    *) requires_store=true ;;
+  esac
+done <<< "$paths"
+if [[ "$requires_store" == true ]]; then
   echo 'Native changes: store review path.'
   exec ./scripts/store-release.sh "$@"
 fi
