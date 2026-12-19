@@ -2,6 +2,7 @@
   import { api } from '../api.js';
   import { data, afterSignIn } from '../state.svelte.js';
   import BrandLogo from './BrandLogo.svelte';
+  import { content } from '../content.js';
 
   let { notice = '' } = $props();
 
@@ -44,7 +45,7 @@
 
     <div class="rounded-2xl border border-zinc-200 bg-white p-6 shadow-sm dark:border-zinc-800 dark:bg-zinc-900">
       <h1 class="mb-4 text-lg font-semibold">
-        {mode === 'login' ? 'Welcome back' : 'Create your account'}
+        {mode === 'login' ? content().auth.welcomeBack : content().auth.createAccount}
       </h1>
       <form onsubmit={submit} class="space-y-3">
         {#if mode === 'register'}

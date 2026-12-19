@@ -1,1 +1,1 @@
-First release of TooDue for iPhone and iPad.
+Choose Repeat before setting a date, then select the first occurrence. You can now schedule the next task a set number of days after completion.

@@ -112,7 +112,11 @@ async fn main() {
 
 /// Every route the server answers, with shared layers.
 fn router(state: AppState) -> Router {
+    let mobile_content =
+        PathBuf::from(std::env::var("STATIC_DIR").unwrap_or_else(|_| "./static".into()))
+            .join("mobile/content.json");
     let api = Router::new()
+        .route_service("/mobile/content.json", ServeFile::new(mobile_content))
         .route("/auth/register", post(auth::register))
         .route("/auth/login", post(auth::login))
         .route("/auth/logout", post(auth::logout))

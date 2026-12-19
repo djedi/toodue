@@ -1,10 +1,12 @@
 {
   "name": "toodue-frontend",
   "private": true,
-  "version": "1.0.1",
+  "version": "1.0.3",
   "type": "module",
   "scripts": {
     "dev": "node scripts/gen-icons.mjs && vite",
+    "prebuild": "node scripts/content-release.mjs --check",
+    "prebuild:native": "node scripts/content-release.mjs --check",
     "build": "node scripts/gen-icons.mjs && vite build",
     "preview": "vite preview",
     "icons": "node scripts/gen-icons.mjs",

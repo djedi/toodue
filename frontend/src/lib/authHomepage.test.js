@@ -3,9 +3,11 @@ import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 
 const source = readFileSync(new URL('./components/Auth.svelte', import.meta.url), 'utf8');
+const defaults = JSON.parse(readFileSync(new URL('./content-defaults.json', import.meta.url), 'utf8'));
 
 test('logged-out auth page keeps login focused and minimal', () => {
-  assert.match(source, /Welcome back/);
+  assert.match(source, /content\(\)\.auth\.welcomeBack/);
+  assert.equal(defaults.auth.welcomeBack, 'Welcome back');
   assert.match(source, /Log in/);
   assert.match(source, /Sign up/);
   assert.doesNotMatch(source, /ThemeSwitcher/);

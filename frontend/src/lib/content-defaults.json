@@ -1,0 +1,10 @@
+{
+  "auth": {
+    "welcomeBack": "Welcome back",
+    "createAccount": "Create your account"
+  },
+  "theme": {
+    "brand600": "#0284c7",
+    "brand700": "#0369a1"
+  }
+}

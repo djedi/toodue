@@ -2,6 +2,8 @@ import { mount } from 'svelte';
 import './app.css';
 import App from './App.svelte';
 import { initSessionToken, isMobileNative, isNative, isTauri } from './lib/native.js';
+import { content, contentDefaults, setContent } from './lib/content.js';
+import { startupContent, loadContentUpdate, markContentStartupHealthy } from './lib/content-ota.js';
 
 import { applyDisplaySize, readDisplaySize } from './lib/displaySize.js';
 
@@ -17,4 +19,30 @@ if (import.meta.env.PROD && !isNative) {
 
 // The macOS app loads its session token from the Keychain before anything reads it.
 // (No top-level await: the build still targets iOS 15 Safari.)
-initSessionToken().then(() => mount(App, { target: document.getElementById('app') }));
+async function start() {
+  let pinned;
+  if (isMobileNative) {
+
+    try {
+      // The key is bundled at build time; the update is presentation data only.
+      const { default: jwk } = await import('./lib/content-key.json');
+      pinned = jwk;
+      setContent(await startupContent(jwk) ?? contentDefaults);
+    } catch {
+      // Missing/unusable OTA material leaves the bundled defaults in place.
+    }
+  }
+  const { theme } = content();
+  document.documentElement.style.setProperty('--sky-600', theme.brand600);
+  document.documentElement.style.setProperty('--sky-700', theme.brand700);
+  await initSessionToken();
+  mount(App, { target: document.getElementById('app') });
+  if (pinned) setTimeout(() => {
+    try {
+      markContentStartupHealthy();
+      void loadContentUpdate({ defaults: contentDefaults, jwk: pinned }).catch(() => {});
+    } catch { /* Storage may be unavailable. */ }
+  }, 1500);
+}
+
+void start();

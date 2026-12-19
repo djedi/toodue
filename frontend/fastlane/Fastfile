@@ -39,6 +39,20 @@ def app_version
   JSON.parse(File.read(File.join(APP_ROOT, "package.json"))).fetch("version")
 end
 
+# Store-mutating lanes must be reached through scripts/store-release.sh with an
+# explicit --release. This prevents a copied Fastlane command from uploading or
+# submitting by accident.
+def require_release_confirmation!
+  UI.user_error!("Refusing store mutation: run scripts/store-release.sh --release ...") unless ENV["TOODUE_RELEASE_CONFIRM"] == "1"
+end
+
+def require_release_notes!
+  ios_notes = File.join(__dir__, "metadata", "en-US", "release_notes.txt")
+  android_notes = File.join(__dir__, "metadata", "android", "en-US", "changelogs", "default.txt")
+  UI.user_error!("Missing iOS release notes: #{ios_notes}") unless File.size?(ios_notes)
+  UI.user_error!("Missing Android release notes: #{android_notes}") unless File.size?(android_notes)
+end
+
 def build_web_and_sync
   Dir.chdir(APP_ROOT) do
     sh("env -u CAP_DEV_HTTP VITE_API_BASE=#{release_api_base.shellescape} npm run build:native")
@@ -82,8 +96,14 @@ platform :ios do
     )
   end
 
+  desc "Build signed IPA for inspection; no store upload"
+  lane :candidate do
+    archive(api_key: asc_api_key)
+  end
+
   desc "Build the web app, archive a signed release and upload it to TestFlight"
   lane :beta do
+    require_release_confirmation!
     api_key = asc_api_key
     archive(api_key: api_key)
     upload_to_testflight(api_key: api_key, skip_waiting_for_build_processing: true)
@@ -91,6 +111,7 @@ platform :ios do
 
   desc "Push fastlane/metadata and fastlane/screenshots to App Store Connect (no build, no submit)"
   lane :metadata do
+    require_release_confirmation!
     deliver(
       api_key: asc_api_key,
       app_version: app_version,
@@ -105,6 +126,8 @@ platform :ios do
 
   desc "Build, upload, push metadata and submit the package.json version for App Review"
   lane :release do
+    require_release_confirmation!
+    require_release_notes!
     api_key = asc_api_key
     archive(api_key: api_key)
     deliver(
@@ -114,7 +137,8 @@ platform :ios do
       skip_screenshots: !screenshots_present?,
       overwrite_screenshots: true,
       submit_for_review: true,
-      automatic_release: true,
+      # Approval never publishes without a separate, intentional release action.
+      automatic_release: false,
       force: true,
       precheck_include_in_app_purchases: false,
       submission_information: {
@@ -123,6 +147,20 @@ platform :ios do
         content_rights_contains_third_party_content: false
       }
     )
+  end
+
+  desc "Explicit, fail-closed iOS build and App Review submission (manual release)"
+  lane :store_release do
+    require_release_confirmation!
+    require_release_notes!
+    release
+  end
+
+  desc "Read-only App Store Connect build-number audit"
+  lane :readiness do
+    api_key = asc_api_key
+    UI.message("App Store Connect latest TestFlight build: #{latest_testflight_build_number(api_key: api_key, initial_build_number: 0)}")
+    UI.message("Candidate marketing version: #{app_version}")
   end
 end
 
@@ -136,6 +174,13 @@ platform :android do
       google_play_track_version_codes(json_key: play_json_key, package_name: PACKAGE_NAME, track: track)
     rescue StandardError
       []
+    end
+    (codes.map(&:to_i).max || 0) + 1
+  end
+
+  def next_version_code_strict
+    codes = %w[internal alpha beta production].flat_map do |track|
+      google_play_track_version_codes(json_key: play_json_key, package_name: PACKAGE_NAME, track: track)
     end
     (codes.map(&:to_i).max || 0) + 1
   end
@@ -172,6 +217,8 @@ platform :android do
 
   desc "Build a signed AAB and upload it to the Play internal testing track"
   lane :internal do
+    require_release_confirmation!
+    require_release_notes!
     upload_to_play_store(
       json_key: play_json_key,
       package_name: PACKAGE_NAME,
@@ -188,6 +235,7 @@ platform :android do
 
   desc "Promote the latest internal build to production (ROLLOUT=0.2 for a staged rollout)"
   lane :promote do
+    require_release_confirmation!
     upload_to_play_store(
       json_key: play_json_key,
       package_name: PACKAGE_NAME,
@@ -201,6 +249,7 @@ platform :android do
 
   desc "Push the Play listing text and graphics from fastlane/metadata/android"
   lane :metadata do
+    require_release_confirmation!
     upload_to_play_store(
       json_key: play_json_key,
       package_name: PACKAGE_NAME,
@@ -209,5 +258,34 @@ platform :android do
       skip_upload_aab: true,
       skip_upload_changelogs: true
     )
+  end
+
+  desc "Explicit, fail-closed Android AAB upload to exactly one requested track"
+  lane :store_release do |options|
+    require_release_confirmation!
+    require_release_notes!
+    track = options[:track].to_s
+    UI.user_error!("track must be internal or production") unless %w[internal production].include?(track)
+    ensure_modern_jdk
+    %w[TOODUE_UPLOAD_STORE_FILE TOODUE_UPLOAD_STORE_PASSWORD TOODUE_UPLOAD_KEY_ALIAS TOODUE_UPLOAD_KEY_PASSWORD].each do |k|
+      UI.user_error!("Set #{k} in fastlane/.env (see .env.example)") if ENV[k].to_s.empty?
+    end
+    build_web_and_sync
+    version_code = next_version_code_strict
+    UI.message("Building #{app_version} (#{version_code}) for #{track}; no promotion will occur")
+    aab = gradle(project_dir: ANDROID_DIR, tasks: ["clean", "bundleRelease"], properties: { "toodueVersionCode" => version_code, "toodueVersionName" => app_version })
+    upload_to_play_store(json_key: play_json_key, package_name: PACKAGE_NAME, track: track, aab: aab,
+                         release_status: "completed", skip_upload_metadata: true,
+                         skip_upload_changelogs: false, skip_upload_images: true,
+                         skip_upload_screenshots: true)
+  end
+
+  desc "Read-only Google Play track/version-code audit"
+  lane :readiness do
+    %w[internal alpha beta production].each do |track|
+      codes = google_play_track_version_codes(json_key: play_json_key, package_name: PACKAGE_NAME, track: track)
+      UI.message("Play #{track} version codes: #{codes.join(', ')}")
+    end
+    UI.message("Candidate marketing version: #{app_version}")
   end
 end
