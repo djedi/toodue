@@ -445,11 +445,13 @@ components:
           - 'null'
           format: date
         repeat_rule:
-          type:
-          - string
-          - 'null'
-          enum: [daily, weekly, monthly, yearly, null]
-          description: Requires `due_date` and is not allowed on subtasks.
+          anyOf:
+          - type: string
+            enum: [daily, weekly, monthly, yearly]
+          - type: string
+            pattern: '^after:[0-9]+$'
+          - type: 'null'
+          description: "daily, weekly, monthly, yearly, or after:N for 1-3650 days after completion. Requires `due_date` and is not allowed on subtasks."
         priority:
           type: integer
           minimum: 1
@@ -609,10 +611,13 @@ components:
           - 'null'
           format: date
         repeat_rule:
-          type:
-          - string
-          - 'null'
-          enum: [daily, weekly, monthly, yearly, null]
+          anyOf:
+          - type: string
+            enum: [daily, weekly, monthly, yearly]
+          - type: string
+            pattern: '^after:[0-9]+$'
+          - type: 'null'
+          description: daily, weekly, monthly, yearly, or after:N for 1-3650 days after completion.
         priority:
           type: integer
           minimum: 1

@@ -15,6 +15,8 @@
   let due_time = $state('');
   let deadline = $state('');
   let repeat_rule = $state('');
+  let pendingRepeat = $state('');
+  let customDays = $state(1);
   let priority = $state(4);
   let project_id = $state(
     ui.quickAdd?.project_id ??
@@ -46,7 +48,7 @@
       due_date = option.repeat_rule && due_date ? due_date : option.due_date ?? '';
       if (!due_date) { due_time = ''; repeat_rule = ''; }
     }
-    if (option.repeat_rule) repeat_rule = option.repeat_rule;
+    if (option.repeat_rule) selectRepeat(option.repeat_rule);
     dismissed = true;
     await tick();
     nameInput?.focus();
@@ -69,7 +71,26 @@
     }
   }
 
-  let pickerFor = $state(null); // 'due' | 'deadline'
+  let pickerFor = $state(null); // 'due' | 'deadline' | 'repeat-start'
+
+  function selectRepeat(rule) {
+    if (!rule) {
+      repeat_rule = '';
+      pendingRepeat = '';
+      return;
+    }
+    const value = rule === 'after' ? `after:${customDays}` : rule;
+    if (due_date) repeat_rule = value;
+    else {
+      pendingRepeat = value;
+      pickerFor = 'repeat-start';
+    }
+  }
+
+  function updateCustomDays(e) {
+    customDays = Number(e.target.value);
+    if (Number.isInteger(customDays) && customDays >= 1 && customDays <= 3650) selectRepeat('after');
+  }
 
   $effect(() => {
     nameInput?.focus();
@@ -199,15 +220,22 @@
         <select
           id="quick-add-repeat"
           aria-label="Repeat"
-          bind:value={repeat_rule}
-          disabled={!due_date}
-          class="bg-transparent outline-none disabled:opacity-50"
+          value={repeat_rule.startsWith('after:') ? 'after' : repeat_rule}
+          onchange={(e) => selectRepeat(e.target.value)}
+          class="bg-transparent outline-none"
         >
           {#each repeatOptions as option}
             <option value={option.value}>{option.label}</option>
           {/each}
         </select>
       </label>
+      {#if repeat_rule.startsWith('after:')}
+        <label class={chip}>
+          <span>After</span>
+          <input aria-label="Days after completion" type="number" min="1" max="3650" required value={customDays} onchange={updateCustomDays} class="w-14 bg-transparent outline-none" />
+          <span>days</span>
+        </label>
+      {/if}
       <button type="button" class={chip} title="Deadline" onclick={() => (pickerFor = 'deadline')}>
         <Flag size={14} class="text-amber-600" />
         {deadline ? dayLabel(deadline) : 'Deadline'}
@@ -284,6 +312,20 @@
     allowsTime={false}
     onselect={(d) => (deadline = d ?? '')}
     onclose={() => (pickerFor = null)}
+  />
+{:else if pickerFor === 'repeat-start'}
+  <DatePicker
+    title="Start date"
+    date={null}
+    onselect={(d, t) => {
+      if (d) {
+        due_date = d;
+        due_time = t ?? '';
+        repeat_rule = pendingRepeat;
+      }
+      pendingRepeat = ''; pickerFor = null;
+    }}
+    onclose={() => { pendingRepeat = ''; pickerFor = null; }}
   />
 {/if}
 

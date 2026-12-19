@@ -289,7 +289,11 @@ fn task_fields() -> Value {
         "due_date": { "type": ["string", "null"], "description": "Due date, YYYY-MM-DD. null clears it." },
         "due_time": { "type": ["string", "null"], "description": "Due time, HH:MM (24h). Requires due_date." },
         "deadline": { "type": ["string", "null"], "description": "Hard deadline, YYYY-MM-DD" },
-        "repeat_rule": { "type": ["string", "null"], "enum": ["daily", "weekly", "monthly", "yearly", null], "description": "Repeat schedule. Requires due_date." },
+        "repeat_rule": { "anyOf": [
+            { "type": "string", "enum": ["daily", "weekly", "monthly", "yearly"] },
+            { "type": "string", "pattern": "^after:[0-9]+$" },
+            { "type": "null" }
+        ], "description": "Repeat schedule. Use daily, weekly, monthly, yearly, or after:N for 1-3650 days after completion. Requires due_date." },
         "priority": { "type": "integer", "minimum": 1, "maximum": 4, "description": "1 = P1 (most urgent) … 4 = P4 (default)" },
     })
 }
@@ -669,5 +673,15 @@ mod tests {
                 || (scope == SOWAHABIT_SCOPE && def["name"] != "toodue_sowahabit_create_task");
             assert_eq!(def["annotations"]["readOnlyHint"] == true, read_only);
         }
+    }
+
+    #[test]
+    fn task_tools_advertise_after_completion_repeat_rules() {
+        let repeat_rule = task_fields()["repeat_rule"].clone();
+        assert_eq!(repeat_rule["anyOf"][1]["pattern"], "^after:[0-9]+$");
+        assert!(repeat_rule["description"]
+            .as_str()
+            .unwrap()
+            .contains("after:N"));
     }
 }

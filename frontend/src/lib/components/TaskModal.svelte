@@ -42,7 +42,9 @@
   let newSubtask = $state('');
   let newComment = $state('');
   let fileInput = $state(null);
-  let pickerFor = $state(null); // 'due' | 'deadline'
+  let pickerFor = $state(null); // 'due' | 'deadline' | 'repeat-start'
+  let pendingRepeat = $state(null);
+  let customDays = $state(1);
   let reporting = $state(null); // { kind, targetId, userId, userName } for ReportDialog
   let loadGen = 0; // stale detail responses are dropped
   let pendingSaves = 0; // while > 0, keep the optimistic task over server copies
@@ -141,6 +143,25 @@
 
   function onkeydown(e) {
     if (e.key === 'Escape' && !pickerFor && !reporting) close();
+  }
+
+  function selectRepeat(rule) {
+    const repeat_rule = rule === 'after' ? `after:${customDays}` : rule || null;
+    if (!repeat_rule || task?.due_date) {
+      save({ repeat_rule });
+    } else {
+      pendingRepeat = repeat_rule;
+      pickerFor = 'repeat-start';
+    }
+  }
+
+  function updateCustomDays(e) {
+    customDays = Number(e.target.value);
+    if (Number.isInteger(customDays) && customDays >= 1 && customDays <= 3650) selectRepeat('after');
+  }
+
+  function afterDays(rule) {
+    return Number(rule?.slice(6)) || customDays;
   }
 
   async function save(fields) {
@@ -372,15 +393,18 @@
           <div>
             <div class={fieldLabel}><Repeat2 size={11} class="mr-1 inline" />Repeat</div>
             <select
-              value={task.repeat_rule ?? ''}
-              disabled={!task.due_date || !!task.parent_id}
-              onchange={(e) => save({ repeat_rule: e.target.value || null })}
+              value={task.repeat_rule?.startsWith('after:') ? 'after' : task.repeat_rule ?? ''}
+              disabled={!!task.parent_id}
+              onchange={(e) => selectRepeat(e.target.value)}
               class="{fieldInput} mt-1 disabled:opacity-40"
             >
               {#each repeatOptions as option}
                 <option value={option.value}>{option.label}</option>
               {/each}
             </select>
+            {#if task.repeat_rule?.startsWith('after:')}
+              <input aria-label="Days after completion" type="number" min="1" max="3650" required value={afterDays(task.repeat_rule)} onchange={updateCustomDays} class="{fieldInput} mt-1" />
+            {/if}
           </div>
           <div>
             <div class={fieldLabel}>Priority</div>
@@ -571,6 +595,16 @@
     allowsTime={false}
     onselect={(deadline) => save({ deadline })}
     onclose={() => (pickerFor = null)}
+  />
+{:else if task && pickerFor === 'repeat-start'}
+  <DatePicker
+    title="Start date"
+    date={null}
+    onselect={(due_date, due_time) => {
+      if (due_date && pendingRepeat) save({ due_date, due_time, repeat_rule: pendingRepeat });
+      pendingRepeat = null; pickerFor = null;
+    }}
+    onclose={() => { pendingRepeat = null; pickerFor = null; }}
   />
 {/if}
 

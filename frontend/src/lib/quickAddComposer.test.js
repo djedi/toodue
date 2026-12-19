@@ -89,3 +89,7 @@ test('compact UI wires accessible suggestions keyboard selection focus preservat
  const source = readFileSync(new URL('./components/QuickAdd.svelte', import.meta.url), 'utf8');
  for (const marker of ['role="combobox"', 'role="listbox"', 'aria-activedescendant', 'onpointerdown', 'ArrowDown', 'ArrowUp', "'Tab'", 'parseQuickAdd(name)', '<details', 'Description', 'normalizeRepeatRule']) assert.ok(source.includes(marker), marker);
 });
+test('quick add can choose a repeat before its start date without keeping it on cancellation', () => {
+ const source = readFileSync(new URL('./components/QuickAdd.svelte', import.meta.url), 'utf8');
+ for (const marker of ['function selectRepeat(rule)', "pickerFor = 'repeat-start'", 'title="Start date"', "pendingRepeat = ''; pickerFor = null", 'max="3650"', 'min="1"']) assert.ok(source.includes(marker), marker);
+});

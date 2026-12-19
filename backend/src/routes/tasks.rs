@@ -41,12 +41,17 @@ fn validate_time(s: &str) -> ApiResult<()> {
 
 const REPEAT_RULES: [&str; 4] = ["daily", "weekly", "monthly", "yearly"];
 
+fn after_repeat_days(rule: &str) -> Option<i64> {
+    let days = rule.strip_prefix("after:")?.parse::<i64>().ok()?;
+    (1..=3650).contains(&days).then_some(days)
+}
+
 fn validate_repeat_rule(rule: &str) -> ApiResult<()> {
-    if REPEAT_RULES.contains(&rule) {
+    if REPEAT_RULES.contains(&rule) || after_repeat_days(rule).is_some() {
         Ok(())
     } else {
         Err(ApiError::bad_request(
-            "repeat_rule must be daily, weekly, monthly, or yearly",
+            "repeat_rule must be daily, weekly, monthly, yearly, or after:N (1-3650 days)",
         ))
     }
 }
@@ -71,6 +76,9 @@ fn next_repeating_due_date(
     completed_on: NaiveDate,
 ) -> Option<NaiveDate> {
     let threshold = current.max(completed_on);
+    if let Some(days) = after_repeat_days(rule) {
+        return completed_on.checked_add_signed(Duration::days(days));
+    }
     match rule {
         "daily" | "weekly" => {
             let step = if rule == "daily" { 1 } else { 7 };
@@ -1337,7 +1345,7 @@ pub async fn remove(
 
 #[cfg(test)]
 mod tests {
-    use super::{next_repeating_due_date, roots_reaching_foreign_projects};
+    use super::{next_repeating_due_date, roots_reaching_foreign_projects, validate_repeat_rule};
 
     #[test]
     fn roots_with_subtasks_in_foreign_projects_are_blocked() {
@@ -1403,6 +1411,28 @@ mod tests {
             ),
             Some(date("2028-02-29"))
         );
+    }
+
+    #[test]
+    fn after_repeat_schedules_from_completion_date() {
+        assert_eq!(
+            next_repeating_due_date(
+                date("2026-07-01"),
+                date("2026-07-01"),
+                "after:3",
+                date("2026-07-13"),
+            ),
+            Some(date("2026-07-16"))
+        );
+    }
+
+    #[test]
+    fn after_repeat_rule_requires_days_within_supported_range() {
+        assert!(validate_repeat_rule("after:1").is_ok());
+        assert!(validate_repeat_rule("after:3650").is_ok());
+        for rule in ["after:0", "after:3651", "after:-1", "after:1.5", "after:"] {
+            assert!(validate_repeat_rule(rule).is_err(), "{rule} should be rejected");
+        }
     }
 
     #[test]
