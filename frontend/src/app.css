@@ -136,6 +136,42 @@ body {
     transform 120ms ease;
 }
 
+.task-check[data-subtask] {
+  width: 1.05rem;
+  height: 1.05rem;
+  margin-top: 0;
+}
+
+/* Keep the hit box in normal flow so taps never overlap neighboring rows. */
+@media (pointer: coarse), (max-width: 767px) {
+  button.task-check {
+    position: relative;
+    width: 48px;
+    height: 48px;
+    margin: 0;
+    padding: 10px;
+    border-width: 0;
+    border-radius: 0;
+    background-clip: content-box;
+    touch-action: manipulation;
+  }
+  button.task-check::before {
+    content: '';
+    position: absolute;
+    inset: 10px;
+    box-sizing: border-box;
+    border: 2px solid;
+    border-color: inherit;
+    border-radius: 50%;
+    pointer-events: none;
+  }
+  .task-check + input { min-width: 0; align-self: center; }
+  .task-check + .task-row { padding-left: 2px; }
+  button.task-check svg { width: 18px; height: 18px; }
+  button.task-check:active { transform: none; }
+  button.task-check:active::before { transform: scale(.92); }
+}
+
 .task-check:active {
   transform: scale(0.9);
 }

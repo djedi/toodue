@@ -1,1 +1,1 @@
-Choose Repeat before setting a date, then select the first occurrence. You can now schedule the next task a set number of days after completion.
+Larger completion circles make tasks and subtasks easier to check off. Choose Repeat before setting a date, then select the first occurrence. You can now schedule the next task a set number of days after completion.

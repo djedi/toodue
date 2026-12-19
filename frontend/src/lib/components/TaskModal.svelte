@@ -454,7 +454,7 @@
                     aria-label="Toggle subtask"
                     onclick={() => completeTask(sub, !sub.completed_at).then(load)}
                     class="task-check {checkColors[sub.priority]} {sub.completed_at ? 'bg-current/10' : ''}"
-                    style="width: 1.05rem; height: 1.05rem; margin-top: 0"
+                    data-subtask
                   >
                     {#if sub.completed_at}<Check size={11} strokeWidth={3} />{/if}
                   </button>
