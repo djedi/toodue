@@ -136,7 +136,7 @@ body {
     transform 120ms ease;
 }
 
-.task-check[data-subtask] {
+.task-check:where([data-subtask]) {
   width: 1.05rem;
   height: 1.05rem;
   margin-top: 0;
