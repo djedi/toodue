@@ -21,6 +21,7 @@
   import ReportDialog from './ReportDialog.svelte';
   import {
     ArrowLeft,
+    Pencil,
     Check,
     Trash2,
     Paperclip,
@@ -137,8 +138,20 @@
     return () => bus.removeEventListener('server-event', handler);
   });
 
+  let queuedNavigation = null;
+
+  function navigateTask(nextId) {
+    if (ui.openTaskId !== id) return;
+    // Back can blur a field and start a save in the same gesture.
+    if (pendingSaves) {
+      queuedNavigation = () => navigateTask(nextId);
+      return;
+    }
+    ui.openTaskId = nextId;
+  }
+
   function close() {
-    ui.openTaskId = null;
+    navigateTask(task?.parent_id ?? null);
   }
 
   function onkeydown(e) {
@@ -180,9 +193,16 @@
     try {
       await updateTask(id, fields);
       pendingSaves--;
+      if (!pendingSaves && queuedNavigation) {
+        const go = queuedNavigation;
+        queuedNavigation = null;
+        go();
+        return;
+      }
       await load();
     } catch (err) {
       pendingSaves--;
+      queuedNavigation = null;
       toast(err.message);
       // Undo the optimistic values (unless the user has typed further) and reload what the server has.
       if (prevTask && detail) {
@@ -316,7 +336,7 @@
       >
         <button
           type="button"
-          aria-label="Back to task list"
+          aria-label={task?.parent_id ? 'Back to parent task' : 'Back to task list'}
           onclick={close}
           class="flex min-h-11 flex-none items-center gap-1 rounded-lg px-2 text-sm font-medium text-brand-600 hover:bg-zinc-100 dark:text-brand-400 dark:hover:bg-zinc-800"
         >
@@ -458,10 +478,18 @@
                   >
                     {#if sub.completed_at}<Check size={11} strokeWidth={3} />{/if}
                   </button>
-                  <span class="flex-1 text-sm {sub.completed_at ? 'text-zinc-400 line-through' : ''}">{sub.name}</span>
-                  {#if sub.due_date}
-                    <span class="text-xs text-zinc-400">{dayLabel(sub.due_date)}{sub.due_time ? ` ${fmtTime(sub.due_time)}` : ''}</span>
-                  {/if}
+                  <button
+                    type="button"
+                    aria-label={`Edit subtask: ${sub.name}`}
+                    onclick={() => navigateTask(sub.id)}
+                    class="flex min-h-11 min-w-0 flex-1 items-center gap-2 rounded-lg px-1 text-left text-sm hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                  >
+                    <span class="min-w-0 flex-1 break-words {sub.completed_at ? 'text-zinc-400 line-through' : ''}">{sub.name}</span>
+                    {#if sub.due_date}
+                      <span class="text-xs text-zinc-400">{dayLabel(sub.due_date)}{sub.due_time ? ` ${fmtTime(sub.due_time)}` : ''}</span>
+                    {/if}
+                    <Pencil size={16} class="shrink-0 text-zinc-500" aria-hidden="true" />
+                  </button>
                 </li>
               {/each}
             </ul>

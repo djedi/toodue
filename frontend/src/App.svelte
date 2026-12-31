@@ -261,7 +261,9 @@
     <QuickAdd />
   {/if}
   {#if ui.openTaskId}
-    <TaskModal id={ui.openTaskId} />
+    {#key ui.openTaskId}
+      <TaskModal id={ui.openTaskId} />
+    {/key}
   {/if}
   {#if ui.showSettings}
     <Settings />
